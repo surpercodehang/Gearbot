@@ -1,0 +1,69 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GearBot 三维模型</title>
+<style nonce="__NONCE__">
+:root{font:13px "Microsoft YaHei UI","Segoe UI",sans-serif;color:#262a30}*{box-sizing:border-box}body{margin:0}button,select{font:inherit;color:inherit}button,select,summary{cursor:pointer}button:focus-visible,select:focus-visible{outline:2px solid #bd561e}button{border:1px solid #d7d9dc;border-radius:5px;background:#fff;padding:5px 8px}button:disabled{opacity:.45}[hidden]{display:none!important}
+body{height:100dvh;display:flex;flex-direction:column;background-color:#f2f4f7;background-image:linear-gradient(#dfe3e866 1px,transparent 1px),linear-gradient(90deg,#dfe3e866 1px,transparent 1px),linear-gradient(#e6e9ed88 1px,transparent 1px),linear-gradient(90deg,#e6e9ed88 1px,transparent 1px);background-size:100px 100px,100px 100px,20px 20px,20px 20px;background-position:center}
+#view{flex:1;min-height:0;position:relative;isolation:isolate;overflow:hidden}
+canvas{position:absolute;inset:0;display:block;width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+#parts{position:absolute;left:10px;top:10px;max-width:calc(100% - 20px);background:#fffffff5;border:1px solid #d5d9df;border-radius:5px;padding:5px 8px}
+#hint{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;text-align:center;gap:10px;padding:18px;color:#53606c;overflow-wrap:anywhere}
+.tools{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:2px;background:#fff;border:1px solid #d5d9df;border-radius:7px;padding:4px;white-space:nowrap;box-shadow:0 2px 7px #20293818}.tools button{border:0;background:none}.tools button[aria-pressed=true]{background:#f9e9de;color:#994417}output{font:12px Consolas,monospace;min-width:35px;text-align:center}
+.pop{position:absolute;background:#fff;border:1px solid #d3d9df;box-shadow:0 4px 18px #20293823;border-radius:7px;padding:12px;z-index:2}.pop svg{display:block;width:100%;height:58px}#hovercard{width:min(335px,94%);pointer-events:none}#info{top:48px;right:8px;width:min(270px,94%);max-height:calc(100% - 110px);overflow:auto}
+.metrics{display:flex;flex-wrap:wrap;gap:3px 10px;color:#536170;font-size:12px}.close{float:right}.pop h3{font-size:15px;margin:2px 26px 4px 0;overflow-wrap:anywhere}.id{font-size:11px;color:#68717d;overflow-wrap:anywhere}.shaft-detail{background:#f4f6f8;border-radius:4px;margin:8px 0;padding:6px}.shaft-detail select{width:100%}.pop dl{margin:8px 0}.pop dl div{display:flex;justify-content:space-between;gap:9px;padding:5px 0;border-bottom:1px solid #eef0f2}.pop dd{margin:0;text-align:right;overflow-wrap:anywhere}.pop dt{color:#626c77;flex:none}.cta{background:#bb511a;color:white;border:0}
+#inventory{flex:none;margin:0 12px 12px;background:#fff;border:1px solid #d8dde3;border-radius:8px;box-shadow:0 2px 8px #19253408;overflow:hidden}
+#inventory summary{display:flex;align-items:center;gap:9px;min-height:37px;list-style:none;padding:0 12px;font-size:12px;color:#303841;font-weight:650}
+#inventory summary::-webkit-details-marker{display:none}#inventory summary::after{content:"";width:6px;height:6px;border-right:1.5px solid #727981;border-bottom:1.5px solid #727981;transform:rotate(45deg);margin:0 3px 3px 1px}
+#inventory[open] summary::after{transform:rotate(225deg);margin-top:6px}
+#inventory summary:focus-visible,.pick-part:focus-visible{outline:2px solid #bb5b22;outline-offset:-2px}
+#inventory-total{font:11px Consolas,monospace;color:#626974;background:#f0f2f4;border-radius:4px;padding:2px 5px}
+#units{margin-left:auto;font-size:11px;font-weight:400;color:#67727c}
+.table-scroll{max-height:min(28dvh,215px);overflow:auto;scrollbar-width:thin;scrollbar-color:#cbd0d6 transparent}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px;text-align:left;table-layout:fixed}
+.col-name{width:39%}.col-type{width:15%}
+th,td{padding:6px 11px;border-top:1px solid #eef0f2;vertical-align:middle;line-height:1.4}
+th{position:sticky;top:0;z-index:1;font-size:11px;background:#f7f8fa;color:#616a74;font-weight:550}
+td{overflow-wrap:anywhere}tbody tr{cursor:pointer}tbody tr:hover{background:#f6f8fa}tbody tr.active{background:#fff2e8}tbody tr.active td:first-child{box-shadow:inset 2px 0 #de732f}
+.pick-part{border:0;background:none;padding:0;max-width:100%;font-weight:550;text-align:left;color:#303941;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.part-kind{font-size:11px;color:#5b6470;white-space:nowrap}.param{font-variant-numeric:tabular-nums;color:#495662}
+.tools{bottom:9px}.tools button:hover{background:#f0f2f4}.tools button[aria-pressed=true]{background:#fff0e4;color:#a34212}
+body{background-color:#f2f4f7;background-size:144px 144px,144px 144px,24px 24px,24px 24px}
+#parts,#angle-picker{position:absolute;top:12px;background:#ffffffed;border:1px solid #e0e3e8;border-radius:5px;font-size:11px;padding:5px 7px}
+#parts{left:2.8%;max-width:53%}#angle-picker{right:2.8%;max-width:38%}
+#inventory{margin:0 2.8% 1.8%;border-color:#e1e3e6;border-radius:7px;box-shadow:0 2px 7px #1c293509}
+#inventory summary{min-height:35px}#inventory summary b{font-weight:650;line-height:32px;border-bottom:2px solid #e68a57}
+.table-scroll{max-height:clamp(132px,25.5dvh,248px)}
+.col-name{width:25%}.col-type{width:12%}.col-shaft{width:22%}
+th,td{padding:5px 10px}.owner{color:#5b626d;font-size:11px}.type-label{font-size:11px;color:#366751;background:#edf5f0;border-radius:3px;padding:2px 5px}
+#inventory footer{display:flex;align-items:center;gap:6px;min-height:39px;padding:5px 10px;border-top:1px solid #e8eaed;background:white}
+#source-version{font-size:10px;color:#727780;margin-right:auto}#inventory footer button{font-size:11px;padding:4px 9px;border-radius:4px}
+#open-model-file{background:#26292e;color:white;border-color:#26292e}
+#file-action-status{font-size:11px;margin:0 10px 5px;color:#8c4422}#file-action-status:empty{display:none}
+@media(max-width:460px){#inventory{margin:0 6px 6px}th,td{padding:5px 6px}.col-name{width:35%}.col-type{width:16%}.col-shaft,td.owner,th.owner{display:none}}
+@media(max-height:425px){#inventory summary{min-height:27px}.table-scroll{max-height:22dvh}#parts{top:5px;left:5px}.tools{bottom:4px;padding:2px}#info{top:36px;max-height:calc(100% - 73px)}.hovercard{padding:7px}}
+#edit-launch{border-left:1px solid #dadcde;color:#934417;font-weight:650;margin-left:3px}
+#engineering{background:#fff;border:1px solid #d5dbe1;border-radius:8px;margin:0 2.8% 1.8%;overflow:hidden;display:flex;flex-direction:column;max-height:65dvh;min-height:130px}
+#engineering>header{display:flex;align-items:center;gap:10px;border-bottom:1px solid #e3e6ea;padding:7px 12px}#engineering>header strong{font-size:13px}#engineering>header small{color:#66707c;font-family:Consolas,monospace}#ed-close{margin-left:auto}
+.ed-body{display:grid;grid-template-columns:minmax(96px,24%) minmax(0,1fr);min-height:0}.ed-tree,.ed-scroll{overflow:auto;overscroll-behavior:contain}.ed-tree{background:#fafbfc;border-right:1px solid #e1e5e9;padding:8px}.ed-tree>b{display:block;color:#586474;font-size:11px;margin:6px 1px 3px}.ed-tree button{border:0;background:none;text-align:left;width:100%;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;font-size:12px}.ed-tree button[aria-current=true]{background:#faeade;color:#834018;font-weight:650}.ed-scroll{padding:10px 12px}.ed-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr));gap:7px 10px}
+#engineering label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:#4b5661}#engineering input,#engineering select,#engineering textarea{width:100%;min-width:0;color:#242b33;background:white;border:1px solid #c9ced4;border-radius:4px;padding:5px;font:12px "Segoe UI","Microsoft YaHei UI",sans-serif}#engineering input:focus,#engineering select:focus,#engineering textarea:focus{outline:2px solid #c76c34;outline-offset:1px}
+#ed-fields{border:0;padding:0;margin:0;min-width:0}#engineering h3{margin:10px 0 5px;font-size:12px}#engineering p{font-size:12px;line-height:1.5;margin:5px 0}.ed-context{color:#5a6672}.ed-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.ed-top h2{font-size:15px;margin:0 auto 0 0}.ed-top select{max-width:180px}
+#ed-form svg{height:55px;width:100%}#engineering details{margin:8px 0}#engineering summary{font-size:12px;color:#75411d}.ed-foot{display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:6px 10px;border-top:1px solid #e3e6ea;background:#fbfcfd}
+#ed-status{flex:1;min-width:0;color:#85441f;overflow-wrap:anywhere;max-height:64px;overflow:auto}#ed-primary{background:#a34718;border-color:#a34718;color:white;white-space:nowrap}#ed-review:not(:empty){margin:8px 0;padding:7px 10px;background:#faf5ed;border-left:3px solid #bd7339}#ed-review table{width:100%;table-layout:auto;font-size:12px}#ed-review td,#ed-review th{white-space:normal}
+@media(max-width:520px){.ed-body{grid-template-columns:minmax(0,1fr)}.ed-tree{display:none}#engineering{margin:0 4px 4px;max-height:70dvh}.ed-scroll{padding:7px}.ed-grid{grid-template-columns:repeat(2,minmax(0,1fr))}#toolbar button{padding-inline:5px}}
+#engineering.reviewing:not(.sized){height:min(39dvh,340px)}#engineering.reviewing #ed-review{background:white;border:0;margin:0;padding:1px 0}#engineering.reviewing #ed-review h3{margin:0 0 6px;font-size:14px}#engineering.reviewing #ed-review table{border-top:1px solid #e1e5e9;margin:7px 0}#engineering.reviewing #ed-review tr:first-child{background:#f3f5f7;color:#58616b}
+#ed-grip{width:100%;height:9px;flex:none;cursor:ns-resize;touch-action:none;background:linear-gradient(#aeb7c1,#aeb7c1) center / 36px 3px no-repeat;border:0;padding:0}#engineering.sized{max-height:78dvh}
+#audit{width:min(680px,96vw);max-height:90vh;padding:14px;border:1px solid #cbd1d8;border-radius:8px;color:inherit}#audit::backdrop{background:#17212e55}
+#audit header{display:flex;align-items:center;gap:8px;margin-bottom:10px}#audit header button{margin-left:auto}
+#audit h3{font-size:13px;margin:12px 0 6px}#audit p,#audit li{font-size:12px;line-height:1.55;overflow-wrap:anywhere}#audit table{width:100%;table-layout:auto;margin:5px 0}#audit td,#audit th{white-space:normal;overflow-wrap:anywhere;font-size:12px;padding:4px}
+#audit input{width:100%;padding:6px;border:1px solid #bfc8d1;border-radius:4px}#audit-body{max-height:72vh;overflow:auto}#audit summary{font-size:12px;padding:6px 0}
+.section-nav,.station-row,.ref-bar{display:flex;align-items:end;flex-wrap:wrap;gap:5px;margin:6px 0}.section-nav button,.station-row button,.ref-bar button{font-size:11px}.section-nav select{flex:1;min-width:100px;width:auto!important}.station-row label{flex:1;min-width:92px;max-width:190px}.ref-bar span{color:#576676;font-size:11px;overflow-wrap:anywhere}
+</style></head><body>
+<div id="view"><select id="parts" aria-label="选择模型零部件" hidden></select><select id="angle-picker" aria-label="模型视角" hidden><option value="upright">立向装配视图</option><option value="wide">横向装配视图</option></select><div id="hint" role="status"><span id="load-status">正在生成这个版本的三维预览…</span><button type="button" id="early-audit">先看复载记录</button><button id="retry" hidden>重新生成预览</button></div>
+<div class="tools" id="toolbar" role="toolbar" aria-label="三维模型操作" hidden><button id="rotate-tool" aria-pressed="true">旋转</button><button id="pan-tool" aria-pressed="false">平移</button><button id="minus" aria-label="缩小">−</button><output id="scale">100%</output><button id="plus" aria-label="放大">＋</button><button id="reset">全貌</button><button id="edit-launch" aria-controls="engineering" aria-expanded="false" hidden>工程编辑</button></div>
+<div class="pop" id="hovercard" hidden></div><article class="pop" id="info" hidden></article></div>
+<details id="inventory" hidden><summary><b>零部件参数</b><span id="inventory-total"></span><span id="units">尺寸单位 mm</span></summary>
+<div class="table-scroll"><table aria-label="MASTA 零部件参数"><colgroup><col class="col-name"><col class="col-type"><col class="col-shaft"><col></colgroup><thead><tr><th scope="col">零部件</th><th scope="col">类型</th><th class="owner" scope="col">安装轴</th><th scope="col">建模参数</th></tr></thead><tbody id="component-rows"></tbody></table></div>
+<footer><span id="source-version"></span><button type="button" id="audit-open">核对记录</button><button type="button" id="download-model-file">下载模型</button><button type="button" id="open-model-file">打开 MASTA 模型</button></footer><p id="file-action-status" role="status"></p></details>
+<section id="engineering" aria-label="工程编辑" hidden><button id="ed-grip" role="separator" aria-label="调整工程参数区高度" aria-orientation="horizontal" aria-valuemin="22" aria-valuemax="78" aria-valuenow="60" title="拖动或用上下方向键调整高度"></button><header><strong>工程编辑</strong><small id="ed-base"></small><button id="ed-close" type="button">收起</button></header>
+<div class="ed-body"><nav id="ed-tree" class="ed-tree" aria-label="模型结构"></nav><div class="ed-scroll"><form id="ed-form"><fieldset id="ed-fields"></fieldset></form><div id="ed-review" aria-live="polite"></div></div></div>
+<footer class="ed-foot"><p id="ed-status" role="status"></p><button id="ed-back" hidden>返回修改</button><button id="ed-primary" type="button">核对修改影响</button></footer></section>
+<dialog id="audit" aria-labelledby="audit-title"><header><strong id="audit-title">版本与核对记录</strong><small id="audit-hash"></small><button id="audit-close">关闭</button></header><div id="audit-body" aria-live="polite"></div></dialog>
+<script nonce="__NONCE__" src="engineering-editor.js"></script><script nonce="__NONCE__" src="three.js"></script><script nonce="__NONCE__" src="model-viewer.js"></script></body></html>

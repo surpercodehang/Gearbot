@@ -1,0 +1,36 @@
+# Local developer settings and dependencies
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!/.env.example
+settings.json
+auth.json
+*.local.json
+
+# Generated Windows desktop components
+/desktop/*.exe
+/desktop/*.dll
+/desktop/.sdk/
+/desktop/bin/
+/desktop/obj/
+
+# Project inputs, private recipe catalogs and local outputs
+/ErrorReports/
+/交付/
+/gearbot-data/
+/cad-catalog/
+/src/pdf_dwg/drawing-regions.json
+/src/pdf_dwg/input-shaft.yaml
+/src/pdf_dwg/recipes/
+/src/skills/pdf-to-dwg/references/handover/
+*.dwg
+*.dxf
+*.pdf
+*.masta
+*.zip
+*.log
+/desktop/LICENSE.txt
+/desktop/NOTICE.txt

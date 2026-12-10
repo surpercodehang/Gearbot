@@ -1,0 +1,19 @@
+# GearBot DWG 合成示例 | 轴肩之间的尺寸链与轮廓复核
+profile_regions:
+  - name: Side
+    page: 1
+    box: [12, 36, 72, 64]
+    origin: [15, 50]
+    scale: 1
+    mirrorY: true
+    xSpans:
+      - {name: GrooveWidth, from: 15, to: 20, value: 5}
+verify:
+  mutations: {GrooveWidth: 6}
+  geometry_audit:
+    view: Side
+    bbox_local: [0, -12, 50, 12]
+    bidirectional: true
+    max_p99_sheet_mm: 0.12
+    max_rev_p95_sheet_mm: 0.08
+# 双向残差门限按本图比例、曲率和导入误差标定。

@@ -1,0 +1,15 @@
+# GearBot DWG 合成示例 | 同形跨页剖面
+# 先核实两个视图形状相同，再共用同一组设计控制量。
+views:
+  SourceSection: {ox: 30, oy: 50, scale: 1}
+  DetailSection: {ox: 320, oy: 72, scale: 2}
+params:
+  - {name: SharedJournalDia, value: 12}
+extracted_sections:
+  - id: SecondaryWall
+    source_view: SourceSection
+    view: DetailSection
+    bbox_local: [0, 0, 25, 8]
+    walls:
+      - {id: DetailUpper, seed: [10, 3]}
+# 按本图增加截壁变形映射。核对目标页的独立标注与处理边界。

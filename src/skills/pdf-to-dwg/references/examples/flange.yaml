@@ -1,0 +1,14 @@
+# GearBot DWG 合成示例 | 法兰端视图和共享孔径
+# 片段中的坐标和尺寸用于说明字段。实际孔数、位置和直径取自本图。
+views:
+  Face: {ox: 80, oy: 60, scale: 1}
+params:
+  - {name: BoltHoleDia, value: 8}
+circles:
+  - {id: HoleTop, view: Face, center: [0, 20], diameter: BoltHoleDia}
+  - {id: HoleBottom, view: Face, center: [0, -20], diameter: BoltHoleDia}
+dims:
+  - {view: Face, type: diameter, circle_id: HoleTop, location: [17, 29]}
+verify:
+  mutations: {BoltHoleDia: 9}
+# 另填本图的 verify.geometry_audit。试改后核对每个孔径及孔中心。

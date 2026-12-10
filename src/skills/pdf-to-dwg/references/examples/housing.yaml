@@ -1,0 +1,17 @@
+# GearBot DWG 合成示例 | 同轴孔和外置方框直径
+views:
+  Section: {ox: 50, oy: 60, scale: 1}
+  Face: {ox: 155, oy: 60, scale: 1}
+params:
+  - {name: BoreDia, value: 24}
+circles:
+  - {id: FrontBore, view: Face, center: [0, 0], diameter: BoreDia}
+dims:
+  - {view: Face, type: diameter, circle_id: FrontBore, location: [23, 15], basic: true}
+  - view: Section
+    type: linear
+    p1: [12, -BoreDia/2]
+    p2: [12, BoreDia/2]
+    base: [36, 0]
+    vertical: true
+# 按实际剖壁端点添加几何绑定。复载试改后核对两个视图的孔径和中心。

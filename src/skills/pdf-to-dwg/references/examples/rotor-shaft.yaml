@@ -1,0 +1,12 @@
+# GearBot DWG 合成示例 | 线宽一致的上下剖壁
+extracted_sections:
+  - id: SplitWall
+    view: ShaftSection
+    bbox_local: [0, -12, 32, 12]
+    auto_filter_uniform_lw: true
+    hatch_angles: [45, 135]
+    snap_tol_sheet: 0.03
+    walls:
+      - {id: TopWall, seeds: [[4, 8], [18, 8]]}
+      - {id: BottomWall, seed: [4, -8]}
+# 种子落在已核对的材料子面内。分别检查孔壁、倒角和填充边界。
