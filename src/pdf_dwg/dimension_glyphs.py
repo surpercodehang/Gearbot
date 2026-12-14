@@ -12,7 +12,7 @@ from drawing_topology import read_stroke
 
 
 DECIMAL = r'\d+(?:[.,]\d{1,5})?'
-SPLIT = re.compile(rf'^(?P<nominal>{DECIMAL})\s+(?P<amount>{DECIMAL})$')
+SPLIT = re.compile(rf'^(?P<nominal>{DECIMAL}°?)\s+(?P<amount>{DECIMAL}°?)$')
 SIGNS = '▲△☆★*'
 
 
@@ -151,6 +151,22 @@ def locate_runs(entities,runs):
     return matches
 
 
+def _split_token_spans(run, nominal, amount):
+    """Locate the character-index ranges of nominal and amount inside run.characters."""
+    chars = [normalize('NFKC', ch) for ch, _ in run.characters]
+    joined = ''.join(chars)
+    match = re.search(rf'(?<!\d){re.escape(nominal)}\s+{re.escape(amount)}(?!\d)', joined)
+    if not match:
+        return None
+    nom_start = match.start()
+    nom_end = nom_start + len(nominal)
+    amt_end = match.end()
+    amt_start = amt_end - len(amount)
+    if not (0 <= nom_start < nom_end < amt_start < amt_end <= len(run.characters)):
+        return None
+    return (nom_start, nom_end), (amt_start, amt_end)
+
+
 def recover_runs(entities,runs,ink_for):
     """Return precise text boxes plus independently proved symbol ownership."""
     matches=locate_runs(entities,runs)
@@ -171,28 +187,64 @@ def recover_runs(entities,runs,ink_for):
         level=(b+t)/2
         prefix=''
         source=[entity]
-        body=run.text.strip()
+        raw_body=run.text.strip()
+        wrapped=raw_body.startswith('(') and raw_body.endswith(')')
+        inner=raw_body[1:-1].strip() if wrapped else raw_body
+        stripped=inner.lstrip(SIGNS)
+        lead_signs=inner[:len(inner)-len(stripped)].strip()
+        inner=stripped.strip()
+        rad_prefix=''
+        if len(inner)>1 and inner[0] in ('R','r') and inner[1].isdigit():
+            rad_prefix,inner='R',inner[1:]
         # A radius symbol is textual on most PDFs. A diameter ring with a
         # slash can occupy a separate vector gap before the searchable number.
-        circle=diameter_symbol(ink_for(world_box((lo-1.25*size,lo+.04),(b-.12,t+.12),axis)),axis,level,size)
-        if circle:
-            source.extend(circle)
-            prefix='Ø'
-        group=SPLIT.fullmatch(body)
+        circle=[]
+        if not rad_prefix:
+            circle=diameter_symbol(ink_for(world_box((lo-1.25*size,lo+.04),(b-.12,t+.12),axis)),axis,level,size)
+            if circle:
+                source.extend(circle)
+                prefix='Ø'
+        group=SPLIT.fullmatch(inner)
         box=run.box
+        body=raw_body
         if group:
             # Use the actual blank between the two numeric tokens. Testing a
             # nearby plus mark as the tolerance would mix adjacent callouts.
-            blanks=[cbox for char,cbox in run.characters if char.isspace()]
+            nominal,amount=group['nominal'],group['amount']
+            spans=_split_token_spans(run,nominal,amount)
             symbols=[]
-            if blanks:
-                region=world_box(axis_range(union_boxes(blanks),axis),(b-.15,t+.15),axis)
-                symbols=plus_minus(ink_for(region),axis,size)
+            amt_hi=hi
+            if spans:
+                (_,nom_end),(amt_start,amt_end)=spans
+                gap_lo=axis_range(run.characters[nom_end-1][1],axis)[1]
+                gap_hi=axis_range(run.characters[amt_start][1],axis)[0]
+                amt_hi=axis_range(run.characters[amt_end-1][1],axis)[1]
+                if gap_hi>gap_lo+.05:
+                    region=world_box((gap_lo-.04,gap_hi+.04),(b-.15,t+.15),axis)
+                    symbols=plus_minus(ink_for(region),axis,size)
+            else:
+                blanks=[cbox for char,cbox in run.characters if char.isspace()]
+                if blanks:
+                    region=world_box(axis_range(union_boxes(blanks),axis),(b-.15,t+.15),axis)
+                    symbols=plus_minus(ink_for(region),axis,size)
             if not symbols:
                 continue
             source.extend(symbols)
-            body=f"{group['nominal']}±{group['amount']}"
-        elif circle and re.fullmatch(DECIMAL,body):
+            if nominal.endswith('°') and not amount.endswith('°'):
+                # Plots can outline the small degree symbol after a searchable tolerance.
+                # Claim only the tiny closed glyph at the raised position after the token.
+                for stroke in ink_for(world_box((amt_hi-.08,amt_hi+.62*size),(b+.35*size,t+.18*size),axis)):
+                    trace=read_stroke(stroke)
+                    if trace and trace.closed and len(trace.points)>=4:
+                        x,y,r,u=trace.bounds()
+                        if .07<=min(r-x,u-y) and max(r-x,u-y)<=.32*size:
+                            source.append(stroke)
+                amount+='°'
+            body=f"{rad_prefix}{nominal}±{amount}"
+            if wrapped:
+                body=f"({body})"
+        elif circle and re.fullmatch(DECIMAL,inner):
+            body=inner
             small=[]
             for other in entities:
                 hit=matches.get(other.dxf.handle)
@@ -219,7 +271,12 @@ def recover_runs(entities,runs,ink_for):
                 source.extend(e for row in offsets for e in row[-2:])
                 box=union_boxes([box,*[hit.box for row in offsets for hit in row[2:4]]])
                 consumed.update(x.dxf.handle for x in source)
-        markers=entity.plain_text().strip()
-        markers=markers[:len(markers)-len(markers.lstrip(SIGNS))]
+        elif lead_signs:
+            body=f"{rad_prefix}{inner}"
+            if wrapped:
+                body=f"({body})"
+        dxf_text=entity.plain_text().strip()
+        dxf_markers=dxf_text[:len(dxf_text)-len(dxf_text.lstrip(SIGNS))].strip()
+        markers=dxf_markers or lead_signs
         result.append((prefix+body,box,source,markers))
     return result

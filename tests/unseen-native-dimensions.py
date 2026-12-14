@@ -119,6 +119,18 @@ def make_pdf(target):
     page.draw_polyline([xy(*p) for p in outline],width=.39*K,closePath=True)
     horizontal(page,29,75,77,66,53,'23.00',outlined=True)
     page.insert_text(xy(30,30),'DETAIL SCALE 2:1',fontsize=2*K)
+    page=doc.new_page(width=190*K,height=HEIGHT*K)
+    for center,radii in (((32,32),(4,)),((71,48),(4,6))):
+        for radius in radii:
+            page.draw_circle(xy(*center),radius*K,width=.32*K)
+    horizontal(page,32,71,78,31.15,47.15,'39.00')
+    page.draw_rect(pdf.Rect(xy(48,79.70),xy(54.6,76.40)),width=.09*K)
+    for (x,y) in ((32,32),(71,48)):
+        line(page,(x,y),(104,y))
+    line(page,(102,32),(102,48))
+    arrow(page,102,32,0,1.28,'filled')
+    arrow(page,102,48,0,-1.28,'filled')
+    page.insert_text(xy(103.50,39.35),'16.00',fontsize=2*K)
     doc.save(target)
 
 
@@ -168,12 +180,12 @@ def verify(report_file):
     report=json.loads(report_file.read_text(encoding='utf-8-sig'))
     checks=report['parametric']
     rows=checks['coverage']['sourceCallouts']
-    assert {row['sourceText'] for row in rows}=={'38.00','24','23.00','34.20 / 33.80'},rows
-    assert checks['verifiedWholeDimensions']==checks['changedWholeDimensions']==4
-    assert checks['coverageStats']['nativeEditChecks']['readouts']==4
-    assert {row['page'] for row in rows}=={1,2}
+    assert {row['sourceText'] for row in rows}=={'38.00','24','23.00','34.20 / 33.80','39.00','16.00'},rows
+    assert checks['verifiedWholeDimensions']==checks['changedWholeDimensions']==6
+    assert checks['coverageStats']['nativeEditChecks']['readouts']==6
+    assert {row['page'] for row in rows}=={1,2,3}
     review=checks['coverageStats']['fullSheetReview']
-    assert review['linked']==4 and review['pending']==1,review
+    assert review['linked']==6 and review['pending']==1,review
     assert review['pages']['1']['linked']==3 and review['pages']['2']['linked']==1,review
     lines=(report_file.parent/'整图尺寸核对.csv').read_text(encoding='utf-8-sig')
     assert '999.0' in lines and '标注值与端点量距不一致' in lines
@@ -242,6 +254,36 @@ def verify(report_file):
         assert abs(near-tip)<.005 and abs(near-68.35)<.005
         assert abs(abs(points[1][0]-points[0][0])-11)<.005
         check_rotated_layout(job)
+        check_circle_positions(job,drawing,doc,report,rows)
+
+
+def check_circle_positions(job, drawing, original, report, rows):
+    from engine.param_builder import cold_reload_mutate
+
+    page_offset=report['pages'][2]['x']
+    horizontal_dim=next(row for row in rows if row['sourceText']=='39.00')
+    vertical_dim=next(row for row in rows if row['sourceText']=='16.00')
+    circles=sorted((circle for circle in original.modelspace().query('CIRCLE[layer=="PARAM_OUTLINE"]')
+                    if circle.dxf.center.x>=page_offset),key=lambda circle:circle.dxf.radius)
+    assert len(circles)==3
+    for row,value,dx,dy in ((horizontal_dim,40.5,1.5,0),(vertical_dim,17.25,0,1.25)):
+        staged=job/f"circle-position-{row['handle']}.dxf"
+        cold_reload_mutate(drawing,{row['directControl']:value},staged.with_suffix('.dwg'),
+                           staged,run_paramsync=False,load_live_sync=True)
+        edited=ezdxf.readfile(staged)
+        for circle in circles:
+            changed=edited.entitydb[circle.dxf.handle]
+            assert abs(changed.dxf.radius-circle.dxf.radius)<.005
+            move=circle.dxf.center.x>page_offset+60
+            delta=changed.dxf.center-circle.dxf.center
+            assert abs(delta.x-(dx if move else 0))<.005
+            assert abs(delta.y-(dy if move else 0))<.005
+        for dim in (horizontal_dim,vertical_dim):
+            original_size=float(dim['sourceText'])
+            entity=edited.entitydb[dim['handle']]
+            assert abs(entity.get_measurement()-(value if dim is row else original_size))<.005
+            assert abs(entity.dxf.defpoint3.x-(page_offset+71+dx))<.005
+            assert abs(entity.dxf.defpoint3.y-(48+dy))<.005
 
 
 if __name__=='__main__':

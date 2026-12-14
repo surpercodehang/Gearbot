@@ -15,6 +15,7 @@ from .loop_extractor import (
     union_face_cycles,
 )
 from .param_builder import ParametricDrawingBuilder, eval_expr
+from geometry_roles import register_target
 
 
 def load_spec(spec_path: Path) -> Dict[str, Any]:
@@ -213,7 +214,7 @@ def resolve_solid_recipe(p3d_cfg, b, named_handles, macros):
 
 
 def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh", supplement=None,
-                 search_text=()) -> Dict[str, Any]:
+                 search_text=(), annotation_handles=()) -> Dict[str, Any]:
     """通用声明式编译器：读取 spec.yaml，零丢失提取轮廓 + 绑定参数 + 可选国标汉化(lang=zh/en) + 编译原生参数化 DWG。"""
     spec = load_spec(spec_path)
     proj = spec["project"]
@@ -240,6 +241,7 @@ def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh
             layer_substr=sec.get("layer_substr", ""),
             lw_filter=sec.get("lw_filter"),
             arc_max_deg=float(sec.get("arc_max_deg", 20.0)),
+            exclude_handles=annotation_handles,
             exclude_boxes_local=sec.get("exclude_boxes_local", ()),
             auto_filter_uniform_lw=sec.get("auto_filter_uniform_lw", False),
             hatch_angles=sec.get("hatch_angles", (45.0, 135.0)),
@@ -404,6 +406,7 @@ def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh
                 lineweight=int(wcfg.get("lineweight", 30)),
             )
             named_handles[wcfg.get("id", wcfg["name"])] = (h,sec["view"])
+            register_target(b, h, sec["view"], wcfg)
             hcfg = wcfg.get("hatch")
             if hcfg:
                 b.add_assoc_hatch(
@@ -420,12 +423,13 @@ def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh
             if len(pts_clean) < 2:
                 continue
             pts_spec = [evaluate_deform(x, y, deform_cfg) for (x, y) in pts_clean]
-            b.add_param_polyline(
+            h = b.add_param_polyline(
                 pts_spec, ox=v["ox"], oy=v["oy"], scale=v["scale"], anchor=anchor,
                 layer=sec.get("chain_layer", "PARAM_THIN"),
                 closed=is_closed_ch,
                 lineweight=int(sec.get("chain_lineweight", 18)),
             )
+            register_target(b, h, sec["view"], {})
 
     # 5. 写入显式参数化多段线（支持 mirror_y 对称镜像 + clip_arc 局部圆裁剪 + invisible 3D 桥接轮廓 + 关联剖面线）
     for pl in spec.get("polylines", []):
@@ -447,6 +451,7 @@ def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh
                 invisible=bool(pl.get("invisible", False)),
                 bind=bool(pl.get("bind", True)),
             )
+            register_target(b, h, pl["view"], pl)
             if pl.get("id"):
                 if pl.get("mirror_y"):
                     suffix = "_upper" if s_idx == 0 else "_lower"
@@ -480,6 +485,7 @@ def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh
                 bind=bool(ln.get("bind", True)),
                 invisible=bool(ln.get("invisible", False)),
             )
+            register_target(b, h, ln["view"], ln)
             if ln.get("id"):
                 if ln.get("mirror_y"):
                     suffix = "_upper" if s_idx == 0 else "_lower"
@@ -500,6 +506,7 @@ def compile_spec(spec_path: Path, out_dir_override: Path = None, lang: str = "zh
             color=ci.get("color"),
             bind=bool(ci.get("bind", True)),
         )
+        register_target(b, handle, ci["view"], ci)
         if ci.get("id"):
             named_handles[ci["id"]] = (handle,ci["view"])
 

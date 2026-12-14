@@ -1,6 +1,7 @@
 """Publish engineering controls and compile incidental contour stations into geometry."""
 import ast
 
+from dimension_controls import simplify_ast
 from engine.param_builder import eval_expr
 
 
@@ -25,9 +26,19 @@ class FoldExpression(ast.NodeTransformer):
 def restrict_to_design_controls(builder, coverage, mutations):
     """Retain source-backed design degrees of freedom in an annotated automatic drawing."""
     callouts = coverage.get('sourceCallouts', ())
-    design = list(dict.fromkeys(name for callout in callouts
-                                for name in ([callout['directControl']] if callout.get('directControl')
-                                             else callout.get('parameters', [callout['parameter']]))))
+    extra_recipe = [
+        name for profile in coverage.get('profiles', ())
+        for name in profile.get('parameters', ())
+    ] + [
+        name for item in coverage.get('bound', ()) if item.get('view')
+        for name in (*item.get('parameters', ()), *item.get('steps', ()))
+    ]
+    design = list(dict.fromkeys([
+        *(name for callout in callouts if not callout.get('referenceOnly')
+          for name in ([callout['directControl']] if callout.get('directControl')
+                       else callout.get('parameters', [callout['parameter']]))),
+        *extra_recipe,
+    ]))
     if not design:
         return None
 
@@ -45,7 +56,7 @@ def restrict_to_design_controls(builder, coverage, mutations):
     published, audit = [], []
     for row in builder.vars_list:
         name = row['name']
-        form = folded.visit(ast.parse(row['expr'], mode='eval').body) if row.get('expr') else ast.Constant(row['value'])
+        form = simplify_ast(folded.visit(ast.parse(row['expr'], mode='eval').body)) if row.get('expr') else ast.Constant(row['value'])
         if name in keep:
             published.append({**row, **({'expr': ast.unparse(form)} if row.get('expr') else {})})
         else:
@@ -54,7 +65,7 @@ def restrict_to_design_controls(builder, coverage, mutations):
                               expr=ast.unparse(form) if folded.depends_on_control(form) else None))
 
     def rewrite(text):
-        form = folded.visit(ast.parse(text, mode='eval').body)
+        form = simplify_ast(folded.visit(ast.parse(text, mode='eval').body))
         return ast.unparse(form), folded.depends_on_control(form)
 
     def compile_coordinate(row, expression, value, guide=False):
@@ -93,7 +104,7 @@ def restrict_to_design_controls(builder, coverage, mutations):
                 setattr(entity.dxf, attr, (x, y, getattr(entity.dxf, attr).z))
         if any(live for _, live in rows):
             vertices.extend(row for row, _ in rows)
-        elif entity.dxf.layer in ('PARAM_OUTLINE', 'PARAM_THIN'):
+        elif entity.dxf.layer in ('PARAM_OUTLINE', 'PARAM_THIN') and not any(row.get('auxiliaryGeometry') for row, _ in rows):
             fixed.append(handle)
 
     circles = []

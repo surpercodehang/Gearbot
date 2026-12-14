@@ -15,6 +15,8 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
 {
     private readonly HashSet<Document> documents = new HashSet<Document>();
     private readonly HashSet<Database> queued = new HashSet<Database>();
+    private readonly HashSet<Database> pendingOnCommand = new HashSet<Database>();
+    private readonly Dictionary<Database, int> idleRetries = new Dictionary<Database, int>();
     private bool updating;
 
     public void Initialize()
@@ -64,6 +66,8 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
         document.Database.ObjectModified -= ObjectModified;
         document.CommandEnded -= CommandEnded;
         queued.Remove(document.Database);
+        pendingOnCommand.Remove(document.Database);
+        idleRetries.Remove(document.Database);
     }
 
     private void ObjectModified(object sender, ObjectEventArgs args)
@@ -72,31 +76,53 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
         // Only queue work; recompute after the parameter editor releases the database.
         var variable = args.DBObject as AssocVariable;
         if (!updating && variable != null && !String.IsNullOrEmpty(variable.Name))
+        {
             queued.Add(variable.Database);
+            idleRetries[variable.Database] = 2;
+        }
     }
 
     private void CommandEnded(object sender, CommandEventArgs args)
     {
         var document = sender as Document;
-        if (document != null) Update(document);
+        if (document == null) return;
+        if (pendingOnCommand.Remove(document.Database))
+            queued.Add(document.Database);
+        Update(document, false);
     }
 
     private void Idle(object sender, EventArgs args)
     {
         var document = Application.DocumentManager.MdiActiveDocument;
-        if (document != null && String.IsNullOrEmpty(document.CommandInProgress)) Update(document);
+        if (document != null && String.IsNullOrEmpty(document.CommandInProgress)) Update(document, true);
     }
 
-    private void Update(Document document)
+    private void Update(Document document, bool fromIdle)
     {
         Database db = document.Database;
         if (updating || !queued.Remove(db) || document.IsReadOnly) return;
         updating = true;
         try
         {
+            int pending;
             int changed;
             using (document.LockDocument())
-                changed = ParametricEngine.RefreshLiveReadouts(db);
+                changed = ParametricEngine.RefreshLiveReadouts(db, out pending);
+            if (pending > 0)
+            {
+                pendingOnCommand.Add(db);
+                int left;
+                if (idleRetries.TryGetValue(db, out left) && left > 0)
+                {
+                    idleRetries[db] = fromIdle ? left - 1 : left;
+                    if (!fromIdle || left > 1) queued.Add(db);
+                }
+            }
+            else
+            {
+                pendingOnCommand.Remove(db);
+                idleRetries.Remove(db);
+            }
             if (changed > 0)
             {
                 document.Editor.Regen();
@@ -115,14 +141,19 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
 
 public partial class ParametricEngine
 {
-    internal static int RefreshLiveReadouts(Database db)
+    internal static int RefreshLiveReadouts(Database db, out int pending)
     {
+        pending = 0;
         using (Transaction t = db.TransactionManager.StartTransaction())
         {
             var dictionary=(DBDictionary)t.GetObject(db.NamedObjectsDictionaryId,OpenMode.ForRead);
             if (!dictionary.Contains(META_DICT_KEY)) return 0;
-            int count = SyncToleranceDimensions(db,t,true);
-            int[] layout=LayoutDimensionReadouts(db,t);
+            int skipped;
+            int count = SyncToleranceDimensions(db,t,true,out skipped);
+            int skippedAnnot;
+            count += SyncBoundAnnotations(db,t,true,out skippedAnnot);
+            int[] layout=LayoutDimensionReadouts(db,t,true,true);
+            pending = skipped + skippedAnnot + layout[3];
             t.Commit();
             return count+layout[1];
         }

@@ -106,27 +106,58 @@ def smooth_polygon(trace):
     return bool(turns) and max(map(abs,turns))<math.radians(25) and abs(sum(map(abs,turns))-math.tau)<.15
 
 
-def section_axes(group):
-    flats=[(a,b) for tr in group for a,b in tr.flats if a.distance(b)>=1]
+def _edge_matches_flanks(a, b, angle_flanks):
+    d=b-a
+    L=d.magnitude
+    if L<1e-6:return False
+    u=d/L
+    for s0,s1 in angle_flanks:
+        sv=s1-s0
+        sl=sv.magnitude
+        if sl<1e-6:continue
+        su=sv/sl
+        if abs(u.dot(su))<.99:continue
+        if max(abs((a-s0).det(su)),abs((b-s0).det(su)))<=.15:
+            p0,p1=(a-s0).dot(su),(b-s0).dot(su)
+            if max(p0,p1)>=-.50 and min(p0,p1)<=sl+.50:
+                return True
+    return False
+
+
+def section_axes(group, witnessed=False, angle_flanks=None):
+    min_flat=.45 if witnessed else 1.0
+    flats=[(a,b) for tr in group for a,b in tr.flats if a.distance(b)>=min_flat]
     if len(flats)<3:return None
-    a,b=max(flats,key=lambda s:s[0].distance(s[1]))
+    longest=max(flats,key=lambda s:s[0].distance(s[1]))
+    max_len=longest[0].distance(longest[1])
+    # Prefer an axis-aligned (0°/90°) structural flat as primary axis when reasonably long
+    # so chamfered detail views do not rotate onto a bevel face.
+    ortho=[s for s in flats if min(abs(s[1].x-s[0].x),abs(s[1].y-s[0].y))<=.018*s[0].distance(s[1])]
+    a,b=max(ortho,key=lambda s:s[0].distance(s[1])) if ortho and max(s[0].distance(s[1]) for s in ortho)>=.35*max_len else longest
     u=(b-a).normalize()
     if u.x<-.001 or (abs(u.x)<=.001 and u.y<0):u=-u
     n=u.orthogonal()
     pts=[p for tr in group for p in tr.points]
-    sloped=[(a,b) for a,b in flats if min(abs((b-a).dot(u)),abs((b-a).dot(n)))>.25 and a.distance(b)>1.5]
+    min_slope_len=.45 if witnessed else 1.5
+    min_slope_comp=.15 if witnessed else .25
+    sloped=[(a,b) for a,b in flats if min(abs((b-a).dot(u)),abs((b-a).dot(n)))>min_slope_comp and a.distance(b)>min_slope_len]
+    # Include shorter axial/transverse shoulders (>= 0.35 mm) as station stops so
+    # printed-to-fit sheets still capture every machined step along the view axes.
+    stop_flats=[(a,b) for tr in group for a,b in tr.flats if a.distance(b)>=.35]
+    min_dim=.8 if witnessed else 2.5
+    max_dim=4.5 if witnessed else 9.0
     dims=[]
     for ax in (u,n):
         projected=[p.dot(ax) for p in pts]
         lo,hi=min(projected),max(projected)
-        if hi-lo<2.5:return None
-        stops=sorted([(a+b).dot(ax)/2 for a,b in flats if abs((b-a).dot(ax))<.015]+
+        if hi-lo<min_dim:return None
+        stops=sorted([(a+b).dot(ax)/2 for a,b in stop_flats if abs((b-a).dot(ax))<.015]+
                      [p.dot(ax) for edge in sloped for p in edge])
         stations=[lo]
         for v in stops:
-            if v-stations[-1]>.06 and hi-v>.06:stations.append(v)
+            if v-stations[-1]>.025 and hi-v>.025:stations.append(v)
         dims.append(stations+[hi])
-    if max(k[-1]-k[0] for k in dims)<9:return None
+    if max(k[-1]-k[0] for k in dims)<max_dim:return None
     # A page border or a grid of cells also contains long orthogonal lines.
     # Look for section geometry beyond those two directions.
     if not (sloped or any(t.curved for t in group)):return None
@@ -135,6 +166,7 @@ def section_axes(group):
     angles={}
     vertices=set(pts)
     for a,b in sorted(sloped,key=lambda edge:-edge[0].distance(edge[1])):
+        if angle_flanks is not None and not _edge_matches_flanks(a,b,angle_flanks):continue
         if a not in vertices or b not in vertices:continue
         if a.dot(n)>b.dot(n):a,b=b,a
         indices=[]
@@ -183,7 +215,12 @@ def crowded_linework(group):
     l,b,r,t=zip(*(trace.bounds() for trace in group))
     span=max(max(r)-min(l),max(t)-min(b))
     lengths=[max(box[2]-box[0],box[3]-box[1]) for box in zip(l,b,r,t)]
-    if median(lengths)<min(.48,.06*span):return True
+    if median(lengths)<min(.48,.06*span):
+        # A real machined section on a printed-to-fit sheet contains many short
+        # chamfer/fillet steps alongside multiple long structural contour edges.
+        long_flats=[a.distance(b) for tr in group for a,b in tr.flats if a.distance(b)>=1.5]
+        if not (len(long_flats)>=4 and max(long_flats)>=max(4.0,.15*span)):
+            return True
     if len(group)<80:return False
     directions=defaultdict(int)
     for trace in group:
@@ -193,7 +230,7 @@ def crowded_linework(group):
     return max(directions.values(),default=0)>.65*len(group)
 
 
-def witnessed_section(group, marks):
+def witnessed_section(group, marks, extra_points=()):
     """On dense sheets, constrain only line groups supported by dimension feet."""
     boxes=[trace.bounds() for trace in group]
     left=min(box[0] for box in boxes)
@@ -219,6 +256,21 @@ def witnessed_section(group, marks):
             return False
         if all(map(supported,feet)):
             return True
+    if extra_points:
+        near_pts=[pt for pt in extra_points if left-.20<=pt.x<=right+.20 and bottom-.20<=pt.y<=top+.20]
+        if near_pts:
+            if edges is None:
+                edges=[(a,b) for trace in group for a,b in trace.flats if a.distance(b)>.08]
+            hits=0
+            for pt in near_pts:
+                for a,b in edges:
+                    direction=b-a
+                    t=max(0.,min(1.,(pt-a).dot(direction)/direction.dot(direction)))
+                    if pt.distance(a.lerp(b,t))<=.15:
+                        hits+=1
+                        break
+                if hits>=2:
+                    return True
     return False
 
 
@@ -269,6 +321,12 @@ def discover(space,pages,options,skipped=None):
                 if all(min(abs((q-p).normalize().dot(u)),abs((q-p).normalize().det(u)))<.002
                        for p,q in trace.flats if p.distance(q)>.001):
                     models.append(("plate",[trace],dict(axis=u)))
+            elif trace.closed and not trace.curved and len(trace.points)>=5 and not annotation_inside(trace,ink):
+                p=pages[trace.page-1]
+                if not (r-l>.80*p["widthMm"] and t-b>.70*p["heightMm"]):
+                    sec_data=section_axes([trace])
+                    if sec_data and sec_data.get("angles"):
+                        models.append(("section",[trace],sec_data))
     for rows in open_halves.values():
         rows.sort(key=lambda row:row[0]);starts=[row[0] for row in rows]
         consumed=set()
@@ -287,17 +345,23 @@ def discover(space,pages,options,skipped=None):
     used.update(e.dxf.handle for c in circles for e in c.entities)
     arrows=dimension_arrows(space)
     dense_pages=options.get('dense_dimension_pages',{})
+    extra_witnesses=options.get('dense_extra_witnesses',{})
+    annotated_flanks=options.get('annotated_angle_flanks')
     for group in components:
         if any(e.dxf.handle in used for item in group for e in item.entities):continue
         if crowded_linework(group):
             if skipped is not None:skipped[group[0].page]+=1
             continue
         page_number=group[0].page
-        if page_number in dense_pages and not witnessed_section(group,dense_pages[page_number]):
-            if skipped is not None:
-                skipped[page_number]+=1
-            continue
-        axes=section_axes(group)
+        is_witnessed=False
+        if page_number in dense_pages:
+            if not witnessed_section(group,dense_pages[page_number],extra_witnesses.get(page_number,())):
+                if skipped is not None:
+                    skipped[page_number]+=1
+                continue
+            is_witnessed=True
+        page_flanks=annotated_flanks.get(page_number,()) if annotated_flanks is not None else None
+        axes=section_axes(group,witnessed=is_witnessed,angle_flanks=page_flanks)
         if axes and not dimension_line(group,arrows):
             boxes=[tr.bounds() for tr in group]
             p=pages[group[0].page-1]

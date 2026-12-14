@@ -6,9 +6,9 @@
 | --- | --- | --- |
 | 核对图面 | `read_project_file` | 用项目相对路径、从 1 起的页码、`image=true` 和可选 `crop` 读取原图的尺寸、基准、剖切位置和单位。 |
 | 检查导入几何 | `inspect_cad_pdf` | 输入 `path`，可选 `page`、页内纸面毫米 `region`、`offset`。返回 SHA-256、图层线宽、页偏移和候选轮廓。 |
-| 学习配方 | `read_cad_recipe_guide` | `topic=recipe` 返回本机配方字段和坐标。`topic=api` 读取接口。`topic=handover` 读取案例复核方法，可传 `example` 分页查看所选案例的参考配方。 |
+| 学习配方 | `read_cad_recipe_guide` | `topic=general` 返回 6 阶段纯通用参数化流水线能力。`topic=recipe` 返回本机配方字段和坐标。`topic=api` 读取接口。`topic=handover` 读取案例复核方法，可传 `example` 分页查看所选案例的参考配方。 |
 | 写入本图关系 | `write_project_file` | 输入 JSON 文件名和完整内容，使用工具返回的 `工作文件/…json` 路径。配方用 `source_sha256` 绑定原图。 |
-| 运行转换 | `convert_pdf_to_dwg` | `path` 指当前项目资料。用 `mode=both` 交付二维参数图，用 `mode=solid` 另存三维实体。需要定制时传 `recipe`。读取 `state`、`parameterPreview`、`maxBindingErrorMm`、`solid` 和 `files`。 |
+| 运行转换 | `convert_pdf_to_dwg` | `path` 指当前项目资料。用 `mode=both` 交付二维参数图，用 `mode=solid` 另存三维实体。需要定制时传 `recipe`。要求跳过专用配方时用 `mode=both, genericOnly=true`，省略 `recipe`。结果中的 `genericOnly` 记录实际使用的模式。`dimensionReview` 指向逐页尺寸清单，`dimensionReviewStats` 汇总已验证、参考和待核对项。 |
 
 ## 二维约束的写入和复载
 
@@ -35,6 +35,18 @@
 大量特征按实体分配到多个原生二维约束组，共用的命名设计量仍可在多个组中引用。批量改参校验写入数量，然后在独立复载的 DXF 中逐点核对坐标、圆心、直径和轮廓尺寸，允许最大残差为 0.005 图纸毫米。完整参数索引随 DWG 交付。
 
 参数变量与几何约束均由 AutoCAD 存储在二维 DWG 中。纸面注释可以保留为原始 CAD 对象；报告中的覆盖范围才表示确实绑定的部分。[设计变量](https://help.autodesk.com/cloudhelp/2026/ENU/OARX-ManagedRefGuide/files/OARX-ManagedRefGuide-Autodesk_AutoCAD_DatabaseServices_AssocVariable.html) · [二维约束组](https://help.autodesk.com/cloudhelp/2026/ENU/OARX-ManagedRefGuide/files/OARX-ManagedRefGuide-Autodesk_AutoCAD_DatabaseServices_Assoc2dConstraintGroup.html)
+
+## 既有 DWG 的参数审计
+
+在副本中用 `-PARAMETERS` 的 `?` 读取可见名称、表达式和当前值，再沿 `AssocVariable`、`AssocValueDependency` 和二维约束组定位受控几何。从 `DIMASSOC` 查标注实际引用的对象。引用为 `Defpoints` 引导线时，继续核对共用表达式所驱动的实际轮廓，并在直接改参和复载后测量该轮廓。图纸的视图、参数和实体设置记录可作为定位线索，实体状态以 DWG 中的实际图元为准。 [Autodesk 关联约束组](https://help.autodesk.com/cloudhelp/2026/ENU/OARX-ManagedRefGuide/files/OARX-ManagedRefGuide-Autodesk_AutoCAD_DatabaseServices_Assoc2dConstraintGroup.html) · [Autodesk DIMASSOC 引用字段](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-C0B96256-A911-4B4D-85E6-EB4AF2C91E27.htm)
+
+复载时分别读取有效几何尺寸和尺寸块的渲染文本。公差试改包含仅编辑一侧界限的情况，以检出固定公差偏移随有效值平移。关联已建立时，再用正常的参数编辑入口核对联动组件是否刷新实际上下限、显示精度及外置或多行说明的位置。
+
+## 夹角及倒角尺寸
+
+AutoCAD 的 `LineAngularDimension2` 通过两条直线定义夹角，`Point3AngularDimension` 使用角顶点和两侧点。角度标注使用 `DIMASSOC` 关联几何，设计量另外控制加工斜边。半径和直径用 `DCRADIUS`、`DCDIAMETER` 支持的圆或弧建立几何关系。核对尺寸弧、两根界线、实际斜边的方向及钝角所处象限。[两线角度标注](https://help.autodesk.com/cloudhelp/2026/ENU/OARX-ManagedRefGuide/files/OARX-ManagedRefGuide-Autodesk_AutoCAD_DatabaseServices_LineAngularDimension2.html) · [尺寸约束类型](https://help.autodesk.com/cloudhelp/2022/ENU/AutoCAD-Core/files/GUID-3208AA9B-A1D0-4541-B045-3D81CF6336C2.htm) · [标注关联设置](https://help.autodesk.com/cloudhelp/2025/ENU/AutoCAD-LT/files/GUID-D77085A3-6E4C-4C18-AD70-21F54ED72492.htm)
+
+成对倒角的两侧共用夹角。相邻倒角可分别驱动，台阶宽度和直径需要单独匹配纸面的界线和局部比例。用名义角和偏差控制斜边，用两条关联引导线重建原生角度对象。角度标注使用 `DIMADEC`，线性标注使用 `DIMDEC`。校验时分别读取实际斜边向量夹角、渲染块的角度读数及公差。匿名引导线排除在零件轮廓统计之外。[角度精度及单位 DXF 字段](https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-DXF/files/GUID-A85E8E67-27CD-4C59-BE61-4DC9FADBE74A.htm)
 
 ## 从二维几何生成独立三维 DWG
 

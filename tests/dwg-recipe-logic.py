@@ -5,7 +5,6 @@ from contextlib import chdir
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import ezdxf
 from ezdxf.math import Vec2
@@ -22,36 +21,7 @@ from dimension_controls import move_bore_walls, new_control
 from binding_index import parameter_index
 from source_profiles import bind_source_profiles, station_map
 from features import feature_candidates, geometry_changes, split_circles
-from convert import inspect_source, region_catalog, verified_recipe
-
-
-def check_local_catalog(folder):
-    digest = "b" * 64
-    other = "c" * 64
-    recipe = {"source_sha256": digest, "title": "Synthetic"}
-    regions = {"outline_regions": [{"name": "Face", "page": 1, "box": [0, 0, 40, 20]}]}
-    with patch.dict("os.environ", GEARBOT_CAD_CATALOG=""):
-        assert region_catalog(digest) == {}
-        assert verified_recipe(digest) is None
-    with patch.dict("os.environ", GEARBOT_CAD_CATALOG=str(folder)):
-        recipes = folder / "recipes"
-        recipes.mkdir()
-        (folder / "drawing-regions.json").write_text(json.dumps({digest: regions}), encoding="utf-8")
-        assert region_catalog(digest) == regions
-        assert region_catalog(other) == {}
-        assert verified_recipe(other) is None
-        (recipes / (digest + ".yaml")).write_text(f"source_sha256: {digest}\ntitle: Synthetic\n", encoding="utf-8")
-        assert verified_recipe(digest) == recipe
-        json_recipe = recipes / (digest + ".json")
-        json_recipe.write_text(json.dumps(recipe), encoding="utf-8")
-        assert verified_recipe(digest) == recipe
-        json_recipe.write_text(json.dumps({**recipe, "source_sha256": other}), encoding="utf-8")
-        try:
-            verified_recipe(digest)
-        except ValueError as error:
-            assert "SHA-256" in str(error)
-        else:
-            raise AssertionError("A mismatched recipe was accepted")
+from convert import inspect_source
 
 
 def check_arc_recognition():
@@ -380,7 +350,6 @@ if __name__ == "__main__":
     check_arc_recognition()
     check_long_outline()
     with TemporaryDirectory(prefix="gearbot-recipe-") as temp:
-        check_local_catalog(Path(temp))
         check_dimension_chain(Path(temp))
         check_parallel_lands(Path(temp))
         check_short_shoulders(Path(temp))

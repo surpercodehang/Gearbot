@@ -54,7 +54,7 @@ public partial class ParametricEngine
 
     private string Fmt(double v)
     {
-        return v.ToString("0.########", CultureInfo.InvariantCulture);
+        return v.ToString("0.############", CultureInfo.InvariantCulture);
     }
 
     private ObjectId Post(DBObject obj)
@@ -266,6 +266,10 @@ public partial class ParametricEngine
             RadiusDiameterConstraint.RadDiaConstrType.CircleDiameter,
             MakeValDep(diaVar),
             ObjectId.Null);
+        // Ensure EvaluateTopLevelNetwork emits a geometry-modified event so any
+        // imported ACAD_DIMASSOC on this circle synchronizes before tr2 recomputes blocks.
+        Circle circle = (Circle)tr.GetObject(cid, OpenMode.ForWrite);
+        circle.Radius += 1e-6;
     }
 
     // ==================== Metadata Dictionary Helpers ====================
@@ -350,8 +354,17 @@ public partial class ParametricEngine
 
     private static string ReadoutNumber(double value, int digits, string separator)
     {
-        digits = ReadoutDigits(value,digits);
+        digits = ParameterDigits(value,digits);
         return value.ToString("F" + digits, CultureInfo.InvariantCulture).Replace(".", separator);
+    }
+
+    // User inputs carry up to eight decimal places. Do not infer their
+    // precision from roundoff in the independently measured CAD geometry.
+    private static int ParameterDigits(double value, int digits)
+    {
+        digits = Math.Max(0,Math.Min(8,digits));
+        while (digits < 8 && Math.Abs(value-Math.Round(value,digits)) > 5e-9) digits++;
+        return digits;
     }
 
     private static string NominalDeviationText(JsonElement style, double nominal, double upper, double lower, bool measured)
@@ -359,17 +372,154 @@ public partial class ParametricEngine
         int digits = style.GetProperty("digits").GetInt32();
         int toleranceDigits = style.GetProperty("tolerance_digits").GetInt32();
         string separator = style.GetProperty("separator").GetString();
-        string result = style.GetProperty("prefix").GetString()
-            + (measured ? "<>" : ReadoutNumber(nominal, digits, separator));
+        JsonElement angularEl;
+        string unit = style.TryGetProperty("angular", out angularEl) && angularEl.GetBoolean() ? "%%d" : "";
+        JsonElement radialEl;
+        string radial = style.TryGetProperty("radial", out radialEl) && radialEl.GetBoolean() ? "R" : "";
+        string result = style.GetProperty("prefix").GetString() + radial
+            + (measured ? "<>" : ReadoutNumber(nominal, digits, separator) + unit);
         if (upper > 0 && Math.Abs(upper + lower) < 0.0000001)
-            return result + "%%p" + ReadoutNumber(upper, toleranceDigits, separator);
-        string es = (upper >= 0 ? "+" : "") + ReadoutNumber(upper, toleranceDigits, separator);
-        string ei = (lower >= 0 ? "+" : "") + ReadoutNumber(lower, toleranceDigits, separator);
+            return result + "%%p" + ReadoutNumber(upper, toleranceDigits, separator) + unit;
+        string es = (upper >= 0 ? "+" : "") + ReadoutNumber(upper, toleranceDigits, separator) + unit;
+        string ei = (lower >= 0 ? "+" : "") + ReadoutNumber(lower, toleranceDigits, separator) + unit;
         return result + "{\\H0.7x;\\S" + es + "^ " + ei + ";}";
+    }
+
+    private sealed class GuideMap
+    {
+        public Dictionary<string, string> Linear = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string[]> Angular = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static GuideMap LoadGuideMap(JsonElement root)
+    {
+        var map = new GuideMap();
+        JsonElement guidesEl;
+        if (root.TryGetProperty("dim_guides", out guidesEl) && guidesEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in guidesEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                    map.Linear[prop.Name] = prop.Value.GetString();
+            }
+        }
+        JsonElement angEl;
+        if (root.TryGetProperty("dim_angular_guides", out angEl) && angEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in angEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    var hs = new List<string>();
+                    foreach (JsonElement h in prop.Value.EnumerateArray())
+                        if (h.ValueKind == JsonValueKind.String) hs.Add(h.GetString());
+                    if (hs.Count == 2) map.Angular[prop.Name] = hs.ToArray();
+                }
+            }
+        }
+        return map;
+    }
+
+    private static bool LineMatches(Line g, Point3d a, Point3d b)
+    {
+        return (g.StartPoint.DistanceTo(a) <= 1e-4 && g.EndPoint.DistanceTo(b) <= 1e-4)
+            || (g.StartPoint.DistanceTo(b) <= 1e-4 && g.EndPoint.DistanceTo(a) <= 1e-4);
+    }
+
+    private static bool IsGuidePending(Database targetDb, Transaction t, Dimension dim, GuideMap guides)
+    {
+        if (guides == null || dim == null) return false;
+        string handle = dim.Handle.ToString();
+        var linear = dim as RotatedDimension;
+        string gh;
+        if (linear != null && guides.Linear.TryGetValue(handle, out gh))
+        {
+            ObjectId gid;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(gh, 16)), out gid) || gid.IsErased)
+                return false;
+            var guide = t.GetObject(gid, OpenMode.ForRead) as Line;
+            if (guide == null) return false;
+            return !LineMatches(guide, linear.XLine1Point, linear.XLine2Point);
+        }
+        var angular = dim as LineAngularDimension2;
+        string[] ahs;
+        if (angular != null && guides.Angular.TryGetValue(handle, out ahs) && ahs.Length == 2)
+        {
+            ObjectId g1Id, g2Id;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(ahs[0], 16)), out g1Id) || g1Id.IsErased)
+                return false;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(ahs[1], 16)), out g2Id) || g2Id.IsErased)
+                return false;
+            var g1 = t.GetObject(g1Id, OpenMode.ForRead) as Line;
+            var g2 = t.GetObject(g2Id, OpenMode.ForRead) as Line;
+            if (g1 == null || g2 == null) return false;
+            bool direct = LineMatches(g1, angular.XLine1Start, angular.XLine1End)
+                && LineMatches(g2, angular.XLine2Start, angular.XLine2End);
+            bool swapped = LineMatches(g1, angular.XLine2Start, angular.XLine2End)
+                && LineMatches(g2, angular.XLine1Start, angular.XLine1End);
+            return !(direct || swapped);
+        }
+        return false;
+    }
+
+    private static void SnapDimensionsToGuides(Database targetDb, Transaction t)
+    {
+        string metaJson = ReadMetadataJson(targetDb, t);
+        if (string.IsNullOrEmpty(metaJson)) return;
+        GuideMap guides;
+        using (JsonDocument jdoc = JsonDocument.Parse(metaJson))
+            guides = LoadGuideMap(jdoc.RootElement);
+        foreach (var kv in guides.Linear)
+        {
+            ObjectId dimId, guideId;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(kv.Key, 16)), out dimId) || dimId.IsErased) continue;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(kv.Value, 16)), out guideId) || guideId.IsErased) continue;
+            var linear = t.GetObject(dimId, OpenMode.ForRead) as RotatedDimension;
+            var guide = t.GetObject(guideId, OpenMode.ForRead) as Line;
+            if (linear == null || guide == null) continue;
+            bool need1 = linear.XLine1Point.DistanceTo(guide.StartPoint) > 1e-12;
+            bool need2 = linear.XLine2Point.DistanceTo(guide.EndPoint) > 1e-12;
+            if (need1 || need2)
+            {
+                linear.UpgradeOpen();
+                if (need1) linear.XLine1Point = guide.StartPoint;
+                if (need2) linear.XLine2Point = guide.EndPoint;
+            }
+        }
+        foreach (var kv in guides.Angular)
+        {
+            ObjectId dimId, g1Id, g2Id;
+            if (kv.Value.Length != 2) continue;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(kv.Key, 16)), out dimId) || dimId.IsErased) continue;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(kv.Value[0], 16)), out g1Id) || g1Id.IsErased) continue;
+            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(kv.Value[1], 16)), out g2Id) || g2Id.IsErased) continue;
+            var angular = t.GetObject(dimId, OpenMode.ForRead) as LineAngularDimension2;
+            var g1 = t.GetObject(g1Id, OpenMode.ForRead) as Line;
+            var g2 = t.GetObject(g2Id, OpenMode.ForRead) as Line;
+            if (angular == null || g1 == null || g2 == null) continue;
+            if (angular.XLine1Start.DistanceTo(g1.StartPoint) > 1e-12
+                || angular.XLine1End.DistanceTo(g1.EndPoint) > 1e-12
+                || angular.XLine2Start.DistanceTo(g2.StartPoint) > 1e-12
+                || angular.XLine2End.DistanceTo(g2.EndPoint) > 1e-12)
+            {
+                angular.UpgradeOpen();
+                angular.XLine1Start = g1.StartPoint;
+                angular.XLine1End = g1.EndPoint;
+                angular.XLine2Start = g2.StartPoint;
+                angular.XLine2End = g2.EndPoint;
+            }
+        }
     }
 
     private static int SyncToleranceDimensions(Database targetDb, Transaction t, bool liveOnly = false)
     {
+        int skipped;
+        return SyncToleranceDimensions(targetDb, t, liveOnly, out skipped);
+    }
+
+    private static int SyncToleranceDimensions(Database targetDb, Transaction t, bool liveOnly, out int skippedPending)
+    {
+        skippedPending = 0;
         string metaJson = ReadMetadataJson(targetDb, t);
         if (string.IsNullOrEmpty(metaJson)) return 0;
         Dictionary<string, double> liveVars = ReadLiveAssocVariables(targetDb, t);
@@ -377,6 +527,7 @@ public partial class ParametricEngine
         using (JsonDocument jdoc = JsonDocument.Parse(metaJson))
         {
             JsonElement root = jdoc.RootElement;
+            GuideMap guides = liveOnly ? LoadGuideMap(root) : null;
             JsonElement bindingsEl;
             if (root.TryGetProperty("dim_tol_bindings", out bindingsEl))
             {
@@ -388,6 +539,11 @@ public partial class ParametricEngine
                     if (!targetDb.TryGetObjectId(new Handle(hval), out oid) || oid.IsErased) continue;
                     Dimension dim = t.GetObject(oid, liveOnly ? OpenMode.ForRead : OpenMode.ForWrite) as Dimension;
                     if (dim == null) continue;
+                    if (liveOnly && IsGuidePending(targetDb, t, dim, guides))
+                    {
+                        skippedPending++;
+                        continue;
+                    }
 
                     string tolMode = item.GetProperty("tol_mode").GetString();
                     string tolDisplay = "limits";
@@ -424,14 +580,20 @@ public partial class ParametricEngine
                             // It can update even when this companion is absent.
                             bool measured = Math.Abs(M-nom) < .0000001;
                             string text = NominalDeviationText(style, nom, es, ei, measured);
-                            int digits = ReadoutDigits(nom,style.GetProperty("digits").GetInt32());
+                            int digits = ParameterDigits(nom,style.GetProperty("digits").GetInt32());
+                            JsonElement angularEl;
+                            bool angular = style.TryGetProperty("angular", out angularEl) && angularEl.GetBoolean();
                             if (liveOnly && !dim.Dimtol && !dim.Dimlim && dim.DimensionText == text
-                                && dim.Dimpost == "<>" && (!measured || dim.Dimdec == digits)) continue;
+                                && dim.Dimpost == "<>" && (!measured || (angular ? dim.Dimadec : dim.Dimdec) == digits)) continue;
                             if (!dim.IsWriteEnabled) dim.UpgradeOpen();
                             dim.Dimtol = false;
                             dim.Dimlim = false;
                             dim.Dimpost = "<>";
-                            if (measured) dim.Dimdec = digits;
+                            if (measured)
+                            {
+                                if (angular) dim.Dimadec = digits;
+                                else dim.Dimdec = digits;
+                            }
                             dim.DimensionText = text;
                             dim.RecomputeDimensionBlock(true);
                             synced++;
@@ -447,9 +609,16 @@ public partial class ParametricEngine
                     // Upper display = M + Dimtp = U  =>  Dimtp = U - M
                     // Lower display = M - Dimtm = L  =>  Dimtm = M - L
                     bool showDeviation = tolDisplay == "deviation";
+                    JsonElement precision;
+                    int sourceDigits = item.TryGetProperty("tolerance_digits", out precision)
+                        ? precision.GetInt32() : dim.Dimtdec;
+                    int tolDigits = ParameterDigits(showDeviation ? U-M : U, sourceDigits);
+                    tolDigits = ParameterDigits(showDeviation ? M-L : L, tolDigits);
                     if (liveOnly && Math.Abs(dim.Dimtp-(U-M))<1e-8 && Math.Abs(dim.Dimtm-(M-L))<1e-8
+                        && dim.Dimtdec == tolDigits
                         && dim.Dimtol == showDeviation && dim.Dimlim != showDeviation) continue;
                     if (!dim.IsWriteEnabled) dim.UpgradeOpen();
+                    dim.Dimtdec = tolDigits;
                     dim.Dimtp = U - M;
                     dim.Dimtm = M - L;
                     if (tolDisplay == "deviation")
@@ -478,8 +647,13 @@ public partial class ParametricEngine
                         || oid.IsErased) continue;
                     // An associative dimension cache may still have the previous
                     // endpoints when the parameter command ends. Read its solved guide.
-                    Dimension dim = t.GetObject(oid,OpenMode.ForWrite) as Dimension;
+                    Dimension dim = t.GetObject(oid, liveOnly ? OpenMode.ForRead : OpenMode.ForWrite) as Dimension;
                     if (dim == null) continue;
+                    if (liveOnly && IsGuidePending(targetDb, t, dim, guides))
+                    {
+                        skippedPending++;
+                        continue;
+                    }
                     double measured = dim.Measurement;
                     JsonElement guideHandle;
                     ObjectId guideId;
@@ -496,10 +670,35 @@ public partial class ParametricEngine
                             measured = Math.Abs((guide.EndPoint-guide.StartPoint).DotProduct(direction));
                         }
                     }
-                    int digits = ReadoutDigits(measured*Math.Abs(dim.Dimlfac),item.GetProperty("digits").GetInt32());
-                    if (digits == dim.Dimdec) continue;
+                    var radial = dim as RadialDimension;
+                    JsonElement circleHandle;
+                    if (radial != null && item.TryGetProperty("circle", out circleHandle)
+                        && targetDb.TryGetObjectId(new Handle(Convert.ToInt64(circleHandle.GetString(), 16)), out guideId)
+                        && !guideId.IsErased)
+                    {
+                        var circle = t.GetObject(guideId, OpenMode.ForRead) as Circle;
+                        if (circle != null) measured = circle.Radius;
+                    }
+                    JsonElement angularGuides;
+                    bool angular = item.TryGetProperty("angular_guides",out angularGuides);
+                    if (angular)
+                    {
+                        var vectors = new List<Vector3d>();
+                        foreach (JsonElement h in angularGuides.EnumerateArray())
+                        {
+                            if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(h.GetString(),16)),out guideId)
+                                || guideId.IsErased) continue;
+                            var guide = t.GetObject(guideId,OpenMode.ForRead) as Line;
+                            if (guide != null) vectors.Add(guide.EndPoint-guide.StartPoint);
+                        }
+                        measured = (vectors.Count==2 ? vectors[0].GetAngleTo(vectors[1]) : dim.Measurement)*180/Math.PI;
+                    }
+                    else measured *= Math.Abs(dim.Dimlfac);
+                    int digits = ReadoutDigits(measured,item.GetProperty("digits").GetInt32());
+                    if (digits == (angular ? dim.Dimadec : dim.Dimdec)) continue;
                     if (!dim.IsWriteEnabled) dim.UpgradeOpen();
-                    dim.Dimdec = digits;
+                    if (angular) dim.Dimadec = digits;
+                    else dim.Dimdec = digits;
                     dim.RecomputeDimensionBlock(true);
                     synced++;
                 }
@@ -519,6 +718,90 @@ public partial class ParametricEngine
                     dim.UsingDefaultTextPosition = false;
                     dim.TextPosition = new Point3d(tx, ty, 0.0);
                     dim.RecomputeDimensionBlock(true);
+                }
+            }
+        }
+        return synced;
+    }
+
+    private static int SyncBoundAnnotations(Database targetDb, Transaction t, bool liveOnly, out int skippedPending)
+    {
+        skippedPending = 0;
+        string metaJson = ReadMetadataJson(targetDb, t);
+        if (string.IsNullOrEmpty(metaJson)) return 0;
+        int synced = 0;
+        using (JsonDocument jdoc = JsonDocument.Parse(metaJson))
+        {
+            JsonElement root = jdoc.RootElement;
+            GuideMap guides = liveOnly ? LoadGuideMap(root) : null;
+            JsonElement textEl;
+            if (root.TryGetProperty("text_bindings", out textEl) && textEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in textEl.EnumerateArray())
+                {
+                    string hexH = item.GetProperty("handle").GetString();
+                    string guideH = item.GetProperty("guide").GetString();
+                    ObjectId entId, guideId;
+                    if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(hexH, 16)), out entId) || entId.IsErased) continue;
+                    if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(guideH, 16)), out guideId) || guideId.IsErased) continue;
+                    var guide = t.GetObject(guideId, OpenMode.ForRead) as Line;
+                    var ent = t.GetObject(entId, OpenMode.ForRead) as Entity;
+                    if (guide == null || ent == null) continue;
+                    Point3d target = guide.StartPoint;
+                    Point3d origin;
+                    var mt = ent as MText;
+                    var dt = ent as DBText;
+                    if (mt != null) origin = mt.Location;
+                    else if (dt != null) origin = (dt.Justify != AttachmentPoint.BaseLeft) ? dt.AlignmentPoint : dt.Position;
+                    else continue;
+                    Vector3d delta = new Vector3d(target.X - origin.X, target.Y - origin.Y, 0.0);
+                    if (delta.Length > 1e-4)
+                    {
+                        ent.UpgradeOpen();
+                        ent.TransformBy(Matrix3d.Displacement(delta));
+                        synced++;
+                    }
+                }
+            }
+            JsonElement followEl;
+            if (root.TryGetProperty("dim_line_followers", out followEl) && followEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in followEl.EnumerateArray())
+                {
+                    string hexH = item.GetProperty("handle").GetString();
+                    string guideH = item.GetProperty("guide").GetString();
+                    int shiftAxis = item.GetProperty("axis").GetInt32();
+                    ObjectId dimId, guideId;
+                    if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(hexH, 16)), out dimId) || dimId.IsErased) continue;
+                    if (!targetDb.TryGetObjectId(new Handle(Convert.ToInt64(guideH, 16)), out guideId) || guideId.IsErased) continue;
+                    var linear = t.GetObject(dimId, OpenMode.ForRead) as RotatedDimension;
+                    var guide = t.GetObject(guideId, OpenMode.ForRead) as Line;
+                    if (linear == null || guide == null) continue;
+                    if (liveOnly && IsGuidePending(targetDb, t, linear, guides))
+                    {
+                        skippedPending++;
+                        continue;
+                    }
+                    double targetU = (shiftAxis == 0) ? guide.StartPoint.X : guide.StartPoint.Y;
+                    double curU = (shiftAxis == 0) ? linear.DimLinePoint.X : linear.DimLinePoint.Y;
+                    double delta = targetU - curU;
+                    if (Math.Abs(delta) > 1e-4)
+                    {
+                        linear.UpgradeOpen();
+                        Point3d dp = linear.DimLinePoint;
+                        linear.DimLinePoint = (shiftAxis == 0)
+                            ? new Point3d(dp.X + delta, dp.Y, dp.Z)
+                            : new Point3d(dp.X, dp.Y + delta, dp.Z);
+                        if (!linear.UsingDefaultTextPosition)
+                        {
+                            Point3d tp = linear.TextPosition;
+                            linear.TextPosition = (shiftAxis == 0)
+                                ? new Point3d(tp.X + delta, tp.Y, tp.Z)
+                                : new Point3d(tp.X, tp.Y + delta, tp.Z);
+                        }
+                        linear.RecomputeDimensionBlock(true);
+                        synced++;
+                    }
                 }
             }
         }
@@ -684,7 +967,10 @@ public partial class ParametricEngine
             int nSynced = 0;
             using (Transaction tr2 = db.TransactionManager.StartTransaction())
             {
+                SnapDimensionsToGuides(db, tr2);
                 nSynced = SyncToleranceDimensions(db, tr2);
+                int ignoredPending;
+                SyncBoundAnnotations(db, tr2, false, out ignoredPending);
                 BlockTableRecord ms2 = (BlockTableRecord)tr2.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
                 foreach (ObjectId oid in ms2)
                 {
@@ -728,10 +1014,11 @@ public partial class ParametricEngine
         try
         {
             string path = Environment.GetEnvironmentVariable("GEARBOT_CAD_EDITS");
+            int applied = 0;
             using (var edits = JsonDocument.Parse(File.ReadAllText(path)))
             using (var t = current.TransactionManager.StartTransaction())
             {
-                int applied = 0, requested = 0;
+                int requested = 0;
                 foreach (var property in edits.RootElement.EnumerateObject()) requested++;
                 var networkId = AssocNetwork.GetInstanceFromObject(current.CurrentSpaceId, false, true, "");
                 var network = (AssocNetwork)t.GetObject(networkId, OpenMode.ForRead);
@@ -748,8 +1035,30 @@ public partial class ParametricEngine
                 }
                 if (applied != requested) throw new InvalidOperationException("Requested parameter missing");
                 t.Commit();
-                editor.WriteMessage("\nGBEDIT_OK " + applied + "\n");
             }
+            AssocManager.EvaluateTopLevelNetwork(current, null, 0);
+            using (var t2 = current.TransactionManager.StartTransaction())
+            {
+                GuideMap editGuides = null;
+                string metaJson = ReadMetadataJson(current, t2);
+                if (!string.IsNullOrEmpty(metaJson))
+                    using (JsonDocument jdoc = JsonDocument.Parse(metaJson))
+                        editGuides = LoadGuideMap(jdoc.RootElement);
+                int ignoredPending;
+                SyncBoundAnnotations(current, t2, false, out ignoredPending);
+                var ms2 = (BlockTableRecord)t2.GetObject(current.CurrentSpaceId, OpenMode.ForRead);
+                foreach (ObjectId oid in ms2)
+                {
+                    var dim = t2.GetObject(oid, OpenMode.ForRead) as Dimension;
+                    if (dim != null && dim.Layer == "PARAM_DIM" && !IsGuidePending(current, t2, dim, editGuides))
+                    {
+                        dim.UpgradeOpen();
+                        dim.RecomputeDimensionBlock(true);
+                    }
+                }
+                t2.Commit();
+            }
+            editor.WriteMessage("\nGBEDIT_OK " + applied + "\n");
         }
         catch (System.Exception ex) { editor.WriteMessage("\nGBEDIT_ERROR " + ex.Message + "\n"); }
     }
@@ -766,6 +1075,8 @@ public partial class ParametricEngine
             using (Transaction t = curDb.TransactionManager.StartTransaction())
             {
                 synced = SyncToleranceDimensions(curDb, t);
+                int ignoredPending;
+                synced += SyncBoundAnnotations(curDb, t, false, out ignoredPending);
                 BlockTableRecord curMs = (BlockTableRecord)t.GetObject(curDb.CurrentSpaceId, OpenMode.ForRead);
                 foreach (ObjectId oid in curMs)
                 {

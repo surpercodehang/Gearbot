@@ -5,6 +5,7 @@ from ezdxf.math import Vec2
 
 from drawing_topology import read_stroke
 from engine.param_builder import eval_expr
+from geometry_roles import register_target
 
 
 def bind_source_rounds(builder, views, specs):
@@ -88,6 +89,7 @@ def bind_source_rounds(builder, views, specs):
                 points=[move(p,(p-center).normalize()) for p in trace.points]
                 handle=builder.add_param_polyline(points,0,0,1,anchor,closed=trace.closed,lineweight=entity.dxf.lineweight)
             output=builder.doc.entitydb[handle]
+            register_target(builder,handle,row['view'],row)
             for key in ('color','true_color','linetype'):
                 if entity.dxf.hasattr(key):output.dxf.set(key,entity.dxf.get(key))
             builder.msp.delete_entity(entity)

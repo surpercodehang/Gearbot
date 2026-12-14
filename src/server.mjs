@@ -336,7 +336,7 @@ async function handleToolCall(params) {
   }
 }
 
-async function startTurn(project, chat, text, attachments, response, cadMode) {
+async function startTurn(project, chat, text, attachments, response, cadMode, genericOnly) {
   const history = projects.messages(chat.id).filter(e => ['user','assistant','deliverables','notice'].includes(e.role));
   const startedAt=Date.now(),id=randomUUID();
   const promptRow=projects.addPrompt(chat.id,text.replace(hiddenNames,'〔服务名称〕'),attachments,startedAt,{id,expires:startedAt+settings.turnTimeoutMs+60000});
@@ -347,6 +347,10 @@ async function startTurn(project, chat, text, attachments, response, cadMode) {
   response.writeHead(200, { 'Content-Type':'application/x-ndjson; charset=utf-8' });
   response.flushHeaders();
   publish(turn,{turnStarted:startedAt});
+  // A native AutoCAD build can run for several minutes without producing a step.
+  const heartbeat=setInterval(()=>publish(turn,{heartbeat:true}),30000);
+  heartbeat.unref();
+  response.once('close',()=>clearInterval(heartbeat));
   turn.timer = setTimeout(() => { turn.timedOut=true; turn.probe.abort(); turn.userInput?.resolve({answers:{}}); }, settings.turnTimeoutMs);
   response.on('close', () => {
     if (active !== turn || turn.finishing) return;
@@ -373,18 +377,22 @@ async function startTurn(project, chat, text, attachments, response, cadMode) {
     const nativeTools=[mastaReviewTool,mastaShaftTool,prepareAssemblyTool,runAssemblyTool];
     const tools=toolsForSkills(skills,engineeringTools,nativeTools,cadToolForTurn(customCadScope));
     const selection={projectId:project.id,chatId:chat.id,projectType:project.type,route,reason,skills:skills.map(s=>skillNames[s]),
-      customCadScope:skills.includes('dwg')?customCadScope:undefined};
+      customCadScope:skills.includes('dwg')?customCadScope:undefined,genericOnly};
     audit(turn,{event:'skillSelected',...selection});
     showStep(turn,{id:'skill',type:'mcpToolCall',label:'本轮 · '+routeLabels[route],status:'completed'},true);
-    const loaded=await Promise.all(skills.map(s=>loadSkill(skillPaths[s])));
+    const loaded=await Promise.all(skills.map(s=>loadSkill(skillPaths[s],s==='dwg'?['parametric-modeling.md']:[])));
     const bound=Object.fromEntries(skills.map((s,i)=>[s,loaded[i]]));
     await writeFile(join(directory,'运行配置.json'),JSON.stringify({...selection,
       transport:localCad?'local':'codex-app-server',auth:localCad?'none':'chatgpt',model:localCad?undefined:settings.model,
       reasoningEffort:localCad?undefined:effort,
       tools:localCad?[pdfDwgTool.name]:tools.map(t=>t.name),
-      skillFiles:loaded.map(({path,files})=>({path,files})),toolVersion:bound.masta?mastaToolVersion:undefined},null,2));
+      skillFiles:loaded.map(({path,files,defaultReferences})=>({path,files,defaultReferences})),toolVersion:bound.masta?mastaToolVersion:undefined},null,2));
     const inspectedDrawings=new Set();
     async function convertDrawing(args,id) {
+      if(genericOnly){
+        if(args.mode!=='both'||args.recipe)throw new Error('本轮已选择通用二维参数化，请使用 both 模式并省略配方。');
+        args={...args,genericOnly:true};
+      }
       if(!customCadScope && (args.page!==undefined || args.region!==undefined))
         throw new Error('本轮为整图转换，请省略页码与区域。');
       if(!customCadScope && args.recipe && !inspectedDrawings.has(args.path))
@@ -393,7 +401,7 @@ async function startTurn(project, chat, text, attachments, response, cadMode) {
         throw new Error('请选择本轮所附的 PDF 作为转换来源。');
       const step={id:'cad-'+id,type:'mcpToolCall',label:args.mode==='solid'?'验证二维尺寸并生成三维实体 DWG':args.mode==='both'?'转换 DWG 并复载验证尺寸联动':'转换二维 DWG 并复载'};
       showStep(turn,step,false);
-      audit(turn,{event:'toolCall',tool:pdfDwgTool.name,path:args.path,mode:args.mode,page:args.page,region:args.region,recipe:args.recipe});
+      audit(turn,{event:'toolCall',tool:pdfDwgTool.name,path:args.path,mode:args.mode,page:args.page,region:args.region,recipe:args.recipe,genericOnly:args.genericOnly===true});
       try {
         const result=await convertPdfDwg(args,{cwd:turn.cwd,signal:turn.probe.signal});
         if (result.parameterCount && cadReadouts && !await cadReadouts) {
@@ -414,14 +422,33 @@ async function startTurn(project, chat, text, attachments, response, cadMode) {
     if(localCad) {
       const result=await convertDrawing({path:'资料/'+attachments[0],mode:cadMode},turn.id);
       const lines=[result.pageCount+' 页图纸已转换为二维 DWG，重开后读到 '+result.objects+' 个图元。'];
+      if(result.genericOnly)lines.push('本次按新图通用流程处理，已跳过图纸指纹对应的配方和预设区域。');
       if(result.parameterCount){
         const stats=result.coverageStats;
-        lines.push('已把 '+result.parameterCount+' 个设计尺寸关联到几何，其中 '+stats.markedDesign+' 项有图纸标注依据。'+
+        lines.push('已把 '+result.parameterCount+' 个设计量关联到零件或工艺几何，其中 '+stats.markedDesign+' 项有图纸标注依据。'+
           (stats.visibleNativeParameters===undefined?'':'AutoCAD 参数管理器显示 '+stats.visibleNativeParameters+' 项，含公差上下限和具名推导值。')+
-          '重开试改后测到 '+result.changedGeometry+' 个对象变化。在参数索引查看图纸尺寸名称、单位和联动视图。');
+          '组合改参后测到 '+(stats.changedByRole?.part??0)+' 个零件轮廓和 '+(stats.changedByRole?.process??0)+' 个工艺对象变化。在参数索引查看各项用途和关联视图。');
       }
-      if(result.coverageStats?.verifiedSourceCallouts)lines.push('原图中 '+result.coverageStats.verifiedSourceCallouts+' 处读数已替换为原生尺寸，试改前后的显示见《图面标注复核》。');
-      if(result.coverageStats?.pendingViews.length)lines.push('还有 '+result.coverageStats.pendingViews.length+' 个视图存在待核对的标注或轮廓，详见转换记录。');
+      if(result.coverageStats?.verifiedSourceCallouts){
+        const direct=result.coverageStats?.nativeEditChecks;
+        lines.push('原图中 '+result.coverageStats.verifiedSourceCallouts+' 处读数已替换为原生尺寸'
+          +(direct?.readouts?'（AutoCAD 原生直改复核通过 '+direct.changedReadouts+'/'+direct.readouts+' 处）':'')
+          +'，试改前后的显示见《图面标注复核》。');
+      }
+      if(result.linkageSummary?.totalLinks){
+        const s=result.linkageSummary;
+        const parts=[
+          s.crossViewDiameters?'跨视图直径 '+s.crossViewDiameters+' 处':undefined,
+          s.polarAngles?'极角孔阵 '+s.polarAngles+' 处':undefined,
+          s.sideAngleToMain?'侧视投影 '+s.sideAngleToMain+' 处':undefined,
+          s.detailToMain?'局部联动 '+s.detailToMain+' 处':undefined,
+          s.axialChain?'尺寸链顺推 '+s.axialChain+' 处':undefined,
+        ].filter(Boolean);
+        lines.push('已建立 '+s.totalLinks+' 条跨视图与尺寸链联动（覆盖 '+s.views+' 个视图'
+          +(parts.length?'：'+parts.join('、'):'')+'），可在《联动关系》或点「查看联动」核对。');
+      }
+      const assocHatches=result.coverageStats?.hatchChecks?.nativeEdit?.hatches??result.coverageStats?.hatchChecks?.nominal?.hatches??0;
+      if(assocHatches)lines.push('已将 '+assocHatches+' 组剖面线升级为原生关联 HATCH，拉长或变径后自动随边界重填。');
       if(result.parameterError)lines.push('参数化未通过：'+result.parameterError);
       if(result.coverageWarning)lines.push(result.coverageWarning);
       if(result.solid)lines.push('三维 DWG 已独立重开，含一个原生实体，体积 '+result.solid.volumeMm3.toFixed(3)+' mm³。');
@@ -431,6 +458,7 @@ async function startTurn(project, chat, text, attachments, response, cadMode) {
       return await finish(turn,result.state==='partial'?'partial':'done');
     }
     const instructions=[commonInstructions,'本轮任务范围为'+routeLabels[route]+'。项目默认类型为'+project.type+'。'];
+    if(genericOnly)instructions.push('用户选择了按新图通用流程做二维参数化。请调用 convert_pdf_to_dwg，使用 mode="both" 与 genericOnly=true。');
     if(route==='general')instructions.push('按本轮要求读图、查资料或回答问题。若任务目标仍不明确，询问用户希望读图、转换 DWG 还是建立 MASTA 模型。');
     if(bound.masta)instructions.push(mastaInstructions,await readFile(join(import.meta.dirname,'masta-workflow.md'),'utf8'),
       '可读 MASTA 技能引用：'+JSON.stringify(bound.masta.files.map(f=>f.path)));
@@ -551,9 +579,10 @@ async function readTurn(request) {
       payload.attachments.some(name => typeof name !== 'string' || !name || name.length > 255)) return;
   const text = payload.text.trim();
   const attachments = [...new Set(payload.attachments)];
-  const cadMode=payload.cadMode;
+  const {cadMode,genericOnly}=payload;
+  if(genericOnly!==undefined && (typeof genericOnly!=='boolean' || (genericOnly && cadMode!=='both')))return;
   if(cadMode!==undefined && (!['editable','both','solid'].includes(cadMode)||attachments.length!==1||!(/\.pdf$/i.test(attachments[0]))))return;
-  if (text.length <= 8000 && (text || attachments.length)) return { text, attachments, cadMode };
+  if (text.length <= 8000 && (text || attachments.length)) return { text, attachments, cadMode, genericOnly };
 }
 
 async function steerTurn(chat,{text,attachments},response) {
@@ -737,6 +766,29 @@ async function serveRevision(project,chat,request,response) {
   }
 }
 
+async function serveCadLinkage(project, request, response) {
+  const cwd = await projects.directory(project);
+  const rel = (await readText(request, 1024)).trim();
+  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+  const record = await projectFile(cwd, dir ? dir + '/转换记录.json' : rel);
+  if (!record || record.name !== '转换记录.json') {
+    respond(response, 404, { message: '未找到该图纸的转换记录。' });
+    return;
+  }
+  try {
+    const report = JSON.parse(await readFile(record.path, 'utf8'));
+    const linkage = report.parametric?.coverage?.linkageGraph ?? null;
+    respond(response, 200, {
+      source: report.source ?? '',
+      pages: (report.pages ?? []).map(p => ({ page: p.page, widthMm: p.widthMm, heightMm: p.heightMm })),
+      parameterCount: report.parametric?.parameters?.length ?? 0,
+      linkage,
+    });
+  } catch {
+    respond(response, 422, { message: '联动记录读取失败。' });
+  }
+}
+
 async function serveProjectFile(project, request, response, download) {
   const cwd = await projects.directory(project);
   const file = await projectFile(cwd, await readText(request, 1024));
@@ -868,7 +920,7 @@ const server = createServer(async (request, response) => {
   }
   try {
     const [, projectId, action, chatId, chatAction] =
-      /^projects\/([a-f0-9-]{36})\/(type|files|remove-file|chats|open|open-file|download-file|model-preview|model-record|drawing-page)(?:\/([a-f0-9-]{36})\/(messages|turn|steer|revise|delete))?$/.exec(route) || [];
+      /^projects\/([a-f0-9-]{36})\/(type|files|remove-file|chats|open|open-file|download-file|model-preview|model-record|drawing-page|cad-linkage)(?:\/([a-f0-9-]{36})\/(messages|turn|steer|revise|delete))?$/.exec(route) || [];
     if (projectId) {
       const project = projects.get(projectId);
       const chat = chatId && projects.chat(projectId, chatId);
@@ -896,6 +948,8 @@ const server = createServer(async (request, response) => {
           const view=await readDrawing(project,input,true);
           respond(response,200,view);
         } catch(error){respond(response,422,{message:error.message});}
+      } else if (action === 'cad-linkage') {
+        await serveCadLinkage(project, request, response);
       } else if (action === 'model-record') {
         await serveModelRecord(project,request,response);
       } else if (action === 'model-preview') {
@@ -944,7 +998,7 @@ const server = createServer(async (request, response) => {
         if(chatAction==='steer')return await steerTurn(chat,input,response);
         if (active || revisionJob) respond(response, 409, { state: 'busy' });
         else if (!input.cadMode && !connected) respond(response, 503, { state: 'offline' });
-        else await startTurn(project, projects.chat(projectId, chatId), input.text, input.attachments, response,input.cadMode);
+        else await startTurn(project, projects.chat(projectId, chatId), input.text, input.attachments, response,input.cadMode,input.genericOnly);
       }
       return;
     }

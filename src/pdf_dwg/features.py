@@ -156,7 +156,7 @@ def feature_candidates(space, pages, options):
         sheet = next((p for p in pages if p["x"]-0.01<=x0 and x1<=p["x"]+p["widthMm"]+0.01),None)
         if not sheet or (options.get("page") and sheet["page"] != options["page"]):
             continue
-        if zones and not any(z["page"]==sheet["page"] and
+        if zones and not options.get("extend_automatic") and not any(z["page"]==sheet["page"] and
                 z["box"][0]<=x0-sheet["x"] and x1-sheet["x"]<=z["box"][2] and z["box"][1]<=y0 and y1<=z["box"][3]
                 and (not z.get("lineweights") or entities[0].dxf.get("lineweight",-1) in z["lineweights"]) for z in zones):
             continue
@@ -299,7 +299,7 @@ def stepped_coordinates(builder,pts,closed,stem,bounds):
 
 def bind_features(builder, pages, options):
     regions=[r for r in options.get("profiles",[]) if not options.get("page") or r["page"]==options["page"]]
-    names,mutations,profiles=bind_source_profiles(builder,pages,regions) if not options.get("region") else ([],{},[])
+    names,mutations,profiles=bind_source_profiles(builder,pages,regions,options.get("skip_handles",())) if not options.get("region") else ([],{},[])
     inferred=[]
     crowded=defaultdict(int)
     if options.get("automatic"):
@@ -362,15 +362,120 @@ def bind_features(builder, pages, options):
                 mutations[k]=round(stretch*v+clearance*.02*(1 if j%2 else -1),7)
         view=feature_view(page,(x,y,w,h),pages,options.get("outline_regions",[]))
         coverage.append(dict(page=page,view=view["name"] if view else None,kind=kind,handle=handle,boundsMm=[x,y,w,h],parameters=dims,steps=steps,scale=scale,scaleNote=note))
+    from geometry_roles import register_target
+    for row in [*inferred, *coverage]:
+        for handle in row.get('handles', [row.get('handle')]):
+            register_target(builder, handle, row.get('view') or f"P{row['page']}", {})
     return names,mutations,dict(detected=len(picked),bound=coverage,profiles=profiles,centerStations=pitches,
                                 automatic=bool(options.get("automatic")),discovered=inferred,
                                 skippedDenseLinework=dict(crowded))
 
 
+def couple_projected_circles(builder, pages, callouts, coverage, mutations):
+    """Couple concentric circles in an orthogonally aligned end/side view to main-view diameters."""
+    from dimension_controls import refresh_variables, simplify_expr
+    circles = [item for item in coverage.get("bound", ()) if item.get("kind") == "circle" and item.get("parameters")]
+    if not circles:
+        return []
+    # Cluster concentric circles per page (center within 0.25 mm, diameter >= 3 mm).
+    clusters = []
+    for item in circles:
+        x, y, w, h = item["boundsMm"]
+        if w < 3.0 or abs(w - h) > 0.05:
+            continue
+        cx, cy = x + w / 2.0, y + h / 2.0
+        placed = False
+        for cl in clusters:
+            if cl["page"] == item["page"] and math.hypot(cx - cl["cx"], cy - cl["cy"]) <= 0.25:
+                cl["items"].append((item, w))
+                placed = True
+                break
+        if not placed:
+            clusters.append(dict(page=item["page"], cx=cx, cy=cy, items=[(item, w)]))
+    # Only consider true multi-ring concentric views (>= 2 concentric part circles).
+    concentric = [cl for cl in clusters if len(cl["items"]) >= 2]
+    if not concentric:
+        return []
+    vars_by_name = {v["name"]: v for v in builder.vars_list}
+    # Index live diameter callouts by page.
+    dia_callouts = [
+        c for c in callouts
+        if c.get("diameter") and not c.get("referenceOnly") and c.get("directControl")
+        and c.get("drawnSpanMm") and c.get("viewBoundsMm") is not None
+        and c["directControl"] in vars_by_name
+    ]
+    coupled = []
+    view_counter = defaultdict(int)
+    for cl in concentric:
+        pno = cl["page"]
+        cx, cy = cl["cx"], cl["cy"]
+        # Find orthogonally projected diameter callouts on the same page.
+        aligned = []
+        for c in dia_callouts:
+            if c["page"] != pno:
+                continue
+            bx0, by0, bx1, by1 = c["viewBoundsMm"]
+            axis = c["axis"]
+            # Must be spatially disjoint from the end/side view center.
+            if bx0 - 2.0 <= cx <= bx1 + 2.0 and by0 - 2.0 <= cy <= by1 + 2.0:
+                continue
+            # Vertical diameter on horizontal shaft -> same Y axis; horizontal diameter -> same X axis.
+            if axis == 1 and abs(cy - c["axisCenterMm"]) <= 0.35:
+                aligned.append(c)
+            elif axis == 0 and abs(cx - c["axisCenterMm"]) <= 0.35:
+                aligned.append(c)
+        if not aligned:
+            continue
+        # Match each circle uniquely to its projected diameter within tight tolerance.
+        side_view_name = None
+        used_callouts = set()
+        for item, dia_mm in cl["items"]:
+            tol = max(0.035, 0.0012 * dia_mm)
+            hits = [
+                (abs(dia_mm - c["drawnSpanMm"]), c)
+                for c in aligned
+                if abs(dia_mm - c["drawnSpanMm"]) <= tol and c["directControl"] not in used_callouts
+            ]
+            if len(hits) != 1:
+                continue
+            _, c = hits[0]
+            main_param = c["directControl"]
+            circle_param = next(iter(item["parameters"]))
+            if circle_param not in vars_by_name or "expr" in vars_by_name[circle_param]:
+                continue
+            c_scale = item.get("scale", 1.0) or 1.0
+            m_scale = c.get("scale", 1.0) or 1.0
+            ratio = m_scale / c_scale
+            offset = (dia_mm / c_scale) - ratio * builder.env[main_param]
+            expr = simplify_expr(f"({ratio:.12g})*{main_param}+({offset:.12g})")
+            vars_by_name[circle_param]["expr"] = expr
+            mutations.pop(circle_param, None)
+            used_callouts.add(main_param)
+            if side_view_name is None:
+                view_counter[pno] += 1
+                side_view_name = f"P{pno}_SideView{view_counter[pno]}"
+            builder.metadata.setdefault("geometry_targets", {}).setdefault(item["handle"], {})["view"] = side_view_name
+            coupled.append(dict(page=pno, view=side_view_name, handle=item["handle"],
+                                parameter=main_param, sourceText=c["sourceText"],
+                                diameterMm=round(dia_mm, 4), mainView=c["view"]))
+    if coupled:
+        refresh_variables(builder)
+    return coupled
+
+
 def build_features(raw, pages, options, search_text=()):
     builder=ParametricDrawingBuilder(raw)
+    if any(not page.get('scaleNotes') for page in pages):
+        from stroke_readouts import stroked_scale_notes
+        for page in pages:
+            if not page.get('scaleNotes'):
+                page['scaleNotes']=stroked_scale_notes(builder.msp,page)
     review=None
     dense={}
+    angular_profiles=[]
+    single_angles=[]
+    polar_angles=[]
+    radius_marks=[]
     if options.get('automatic') or options.get('basicFallback'):
         from automatic_dimensions import bind_automatic_dimensions, discover_dimensions
         from dimension_controls import retire_replaced_angle_trials
@@ -379,23 +484,138 @@ def build_features(raw, pages, options, search_text=()):
         review=[]
         marks, dimension_stats = discover_dimensions(builder.msp,pages,{**options,'dimension_handles':reserved,
                                                                       'dimension_review':review})
-        bores=detect_bores(builder.msp,pages,marks,reserved) if options.get('automatic') else {}
-        options = {**options,'skip_handles':reserved | set(options.get('skip_handles',()))}
+        driving_marks=[mark for mark in marks if not mark.label.reference]
+        bores=detect_bores(builder.msp,pages,driving_marks,reserved) if options.get('automatic') else {}
+        extra_geometry=set()
+        if options.get('automatic'):
+            from angular_dimensions import discover_angles
+            from angular_profiles import match_profiles
+            from radius_dimensions import discover_radii
+            angular,linework=discover_angles(builder.msp,pages,options,reserved,review,polar_out=polar_angles)
+            angular_profiles=match_profiles(builder.msp,pages,angular,linework,driving_marks,reserved)
+            paired_angles={id(mark) for profile in angular_profiles for mark in profile.angles}
+            single_angles=[mark for mark in angular if id(mark) not in paired_angles]
+            reserved.update(e.dxf.handle for mark in angular for e in mark.strokes)
+            reserved.update(e.dxf.handle for mark in polar_angles for e in mark.strokes)
+            reserved.update(e.dxf.handle for profile in angular_profiles for _,mark,_ in profile.linear
+                            for e in (*mark.strokes,*mark.readout_extensions))
+            extra_geometry={handle for profile in angular_profiles for handle in profile.retired}
+            radius_marks=discover_radii(builder.msp,pages,options,reserved,review)
+            reserved.update(e.dxf.handle for mark in radius_marks for e in mark.strokes)
+        options = {**options,'skip_handles':reserved | extra_geometry | set(options.get('skip_handles',()))}
         dense=dense_sheet_pages(pages)
-        for mark in marks:
+        for mark in driving_marks:
             if mark.page in dense:
                 dense[mark.page].append(mark)
         options['dense_dimension_pages']=dense
+        if options.get('automatic') and (driving_marks or single_angles or radius_marks):
+            flanks_by_page={}
+            for a_mark in single_angles:
+                flanks_by_page.setdefault(a_mark.page,[]).extend(seg.ends for seg in a_mark.flanks)
+            options['annotated_angle_flanks']=flanks_by_page
+        if options.get('automatic') and dense:
+            extra_witnesses={}
+            for a_mark in (*angular, *polar_angles):
+                if a_mark.page in dense:
+                    extra_witnesses.setdefault(a_mark.page,[]).extend(pt for seg in a_mark.flanks for pt in seg.ends)
+            for r_mark in radius_marks:
+                if r_mark.page in dense:
+                    extra_witnesses.setdefault(r_mark.page,[]).append(r_mark.arrow_tip)
+            options['dense_extra_witnesses']=extra_witnesses
+    else:
+        from dimension_review import inspect_recipe_sheet
+        review,reserved,_=inspect_recipe_sheet(builder.msp,pages,options)
+        options={**options,'skip_handles':reserved | set(options.get('skip_handles',()))}
     names,mutations,coverage=bind_features(builder,pages,options)
+    coverage['annotationSourceHandles']=sorted(reserved)
     if options.get('automatic'):
-        coverage['sourceCallouts'] = bind_automatic_dimensions(builder,pages,marks,coverage,mutations,dimension_stats,bores,reserved)
+        from angular_profiles import bind_section_angles, compile_profile
+        from radius_dimensions import bind_radius_dimensions
+        angular_callouts=[]
+        witnessed_fills=[]
+        used_marks=set()
+        angle_models=[]
+        for index,profile in enumerate(angular_profiles,1):
+            converted,used,verified=compile_profile(builder,profile,mutations,index,review,pages,witnessed_fills)
+            angular_callouts.extend(converted)
+            used_marks.update(used)
+            angle_models.extend(verified)
+        linear_marks=[mark for mark in marks if id(mark) not in used_marks]
+        linear_callouts=bind_automatic_dimensions(builder,pages,linear_marks,coverage,mutations,
+                                                  dimension_stats,bores,reserved,witnessed_fills)
+        section_angle_callouts,section_angle_models=bind_section_angles(
+            builder,pages,single_angles,coverage,mutations,witnessed_fills)
+        angular_callouts.extend(section_angle_callouts)
+        angle_models.extend(section_angle_models)
+        from cross_view_graph import bind_polar_angles, build_linkage_graph, couple_cross_view_graph
+        from hatch_upgrade import upgrade_section_hatches
+        from propagation import (
+            attach_contained_features,
+            attach_secondary_section_features,
+            propagate_section_stations,
+        )
+        polar_callouts,polar_angle_models,polar_models=bind_polar_angles(
+            builder,pages,polar_angles,coverage,mutations,witnessed_fills)
+        if polar_callouts:
+            angular_callouts.extend(polar_callouts)
+            angle_models.extend(polar_angle_models)
+            coverage['polarAngleModels']=polar_models
+        if angular_callouts:
+            coverage['angleModels']=angle_models
+            extra_names=[row['parameter'] for row in angular_callouts]
+            coverage['sourceDesignNames'].extend(extra_names)
+            dimension_stats['angularDimensions']=len(angle_models)
+            dimension_stats['chamferStationDimensions']=len(angular_callouts)-len(angle_models)
+            dimension_stats['witnessed']+=len(angular_callouts)-len(used_marks)
+            dimension_stats['wholeDimensions']+=len(angular_callouts)
+            dimension_stats['retainedReadoutExtensions']+=sum(len(row.get('retainedReadoutExtensions',()))
+                                                             for row in angular_callouts)
+        radius_callouts,radius_models=bind_radius_dimensions(
+            builder,pages,radius_marks,coverage,mutations,angle_models,
+            linear_callouts+angular_callouts,witnessed_fills)
+        if radius_callouts:
+            coverage['radiusModels']=radius_models
+            coverage['sourceDesignNames'].extend(row['parameter'] for row in radius_callouts)
+            dimension_stats['radiusDimensions']=len(radius_callouts)
+            dimension_stats['witnessed']+=len(radius_callouts)
+            dimension_stats['wholeDimensions']+=len(radius_callouts)
+        coverage['sourceCallouts'] = linear_callouts + angular_callouts + radius_callouts
+        coupled, cross_links, view_nodes = couple_cross_view_graph(
+            builder, pages, coverage['sourceCallouts'], coverage, mutations, polar_models=polar_models)
+        if coupled:
+            coverage['coupledProjectedCircles'] = coupled
+            dimension_stats['coupledProjectedCircles'] = len(coupled)
+        prop_links = propagate_section_stations(builder, coverage, mutations)
+        side_handles = {c['handle'] for c in coupled} | {
+            h for pm in polar_models for h in (item['handle'] for item in pm.get('holes', ()))
+        }
+        contained_links = attach_contained_features(builder, coverage, mutations, side_view_handles=side_handles)
+        moving_solid_triangles = []
+        secondary_links = attach_secondary_section_features(
+            builder, coverage, mutations, side_view_handles=side_handles,
+            witnessed_fills=witnessed_fills, moving_solid_triangles=moving_solid_triangles,
+        )
+        upgraded_hatches = upgrade_section_hatches(builder, coverage)
+        if upgraded_hatches:
+            coverage['upgradedHatches'] = upgraded_hatches
+            dimension_stats['upgradedAssocHatches'] = len(upgraded_hatches)
+        linkage = build_linkage_graph(view_nodes, cross_links, prop_links, contained_links + secondary_links, polar_models=polar_models)
+        coverage['linkageGraph'] = linkage
+        dimension_stats['linkageSummary'] = linkage['summary']
+        from arrow_fills import replace_arrow_fills
+        dimension_stats['replacedArrowFillPaths']=replace_arrow_fills(builder.msp,witnessed_fills)
+        for tri in moving_solid_triangles:
+            if tri.get('replacedArrowFills'):
+                builder.add_assoc_hatch(
+                    [tri['handle']], pattern='SOLID', scale=1.0, angle_deg=0.0,
+                    layer='PARAM_HATCH', color=7,
+                )
         names.extend(coverage.get('sourceDesignNames',()))
         retired=retire_replaced_angle_trials(builder,coverage,mutations,set(coverage.get('sourceDesignNames',())))
         if retired:
             coverage['replacedInferredAngles']=retired
             retired_names=set(retired)
             names=[name for name in names if name not in retired_names]
-        coverage['annotationSourceHandles']=sorted(reserved)
         coverage['dimensionRecognition'] = dict(dimension_stats)
         from design_parameter_scope import restrict_to_design_controls
         selection=restrict_to_design_controls(builder,coverage,mutations)
@@ -407,7 +627,8 @@ def build_features(raw, pages, options, search_text=()):
             for row in review:
                 if 'sourceText' in row:
                     row['reason']='basicFallback'
-        source_labels(pages,options,review)
+        if options.get('automatic') or options.get('basicFallback'):
+            source_labels(pages,options,review)
         coverage['dimensionReview']=review
         if (dense and not coverage.get('sourceCallouts')
                 and any(row['page'] in dense and row['status']=='pending' for row in review)):
@@ -425,7 +646,12 @@ def build_features(raw, pages, options, search_text=()):
 def geometry_changes(original, changed, coverage, bindings, mutations):
     from source_callouts import read_source_callouts
     from source_readouts import verify_replaced_readouts
+    from engine.geometry_audit import verify_hatch_associations
+    from geometry_roles import classify_entity, DESIGN_TARGETS
+    from collections import Counter
     callouts=coverage.get("sourceCallouts",[]) if isinstance(coverage,dict) else []
+    metadata=bindings.get('metadata',{})
+    roles=bindings.get('target_roles',{})
     def measures(path, edits):
         doc=ezdxf.readfile(path)
         if isinstance(coverage,dict):
@@ -464,9 +690,11 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
                 residual=max(residual,abs(point[j]-expected))
         if residual>0.005:
             raise ValueError(f"已绑定尺寸的几何实测值与参数公式不符，最大差 {residual:.4f} mm。")
+        by_role={}
         for e in doc.modelspace():
-            if e.dxf.layer not in ("PARAM_OUTLINE","PARAM_THIN"):
+            if e.dxf.layer not in ("PARAM_OUTLINE","PARAM_THIN") and e.dxf.handle not in roles:
                 continue
+            role=roles.get(e.dxf.handle) or classify_entity(e,metadata)
             if e.dxftype()=="CIRCLE":
                 c,r=e.dxf.center,e.dxf.radius
                 vals=[c.x-r,c.y-r,c.x+r,c.y+r]
@@ -478,13 +706,18 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
             else:
                 continue
             data[e.dxf.handle]=vals
-        return data,diameters,residual,read_source_callouts(doc,callouts,values),values
-    old,nominal,err0,old_callouts,old_values=measures(original,{})
-    new,mutated,err1,new_callouts,new_values=measures(changed,mutations)
+            by_role[e.dxf.handle]=role
+        try:
+            hatches=verify_hatch_associations(doc,bindings)
+        except ValueError as error:
+            hatches={'error':str(error)}
+        return data,diameters,residual,read_source_callouts(doc,callouts,values),values,by_role,hatches
+    old,nominal,err0,old_callouts,old_values,old_roles,old_hatches=measures(original,{})
+    new,mutated,err1,new_callouts,new_values,new_roles,new_hatches=measures(changed,mutations)
     for row in callouts:
         key=row['handle']
         row.update(before=old_callouts[key],after=new_callouts[key])
-    if old.keys()!=new.keys():
+    if old_roles!=new_roles:
         raise ValueError("改参复载时有轮廓丢失或被替换。")
     if any(any(abs(a-b)>.005 for a,b in zip(old[handle],new[handle],strict=True))
            for handle in bindings.get('fixed_outline_handles',())):
@@ -511,7 +744,49 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
                         continue
                     if abs(measured-values[name]*f.get("scale",1))>.005:
                         raise ValueError("轮廓的实测宽高与设定的参数值不一致。")
-    count=sum(len(v)==len(new[k]) and any(abs(a-b)>1e-5 for a,b in zip(v,new[k])) for k,v in old.items())
+    verified_angles=[]
+    if isinstance(coverage,dict) and coverage.get('angleModels'):
+        from angular_dimensions import angle_between
+        def _ref_vec(state, ref):
+            if isinstance(ref, (list, tuple)) and len(ref)==3 and isinstance(ref[0], str):
+                h,i,j=ref
+                return Vec2(state[h][2*j:2*j+2])-Vec2(state[h][2*i:2*i+2])
+            (h0,i0),(h1,i1)=ref
+            return Vec2(state[h1][2*i1:2*i1+2])-Vec2(state[h0][2*i0:2*i0+2])
+        for model in coverage['angleModels']:
+            name=model['parameter']
+            measured=[]
+            for state,values in ((old,old_values),(new,new_values)):
+                if 'polarCircleHandle' in model:
+                    l,b,r,t=state[model['polarCircleHandle']]
+                    center=Vec2((l+r)/2,(b+t)/2)
+                    a=center-Vec2(model['polarCenterMm'])
+                    b=Vec2(model['fixedRefDir'])
+                elif 'vertexRefs' in model:
+                    vecs=[_ref_vec(state,ref) for ref in model['vertexRefs']]
+                    if 'fixedRefDir' in model:
+                        vecs.append(Vec2(model['fixedRefDir']))
+                    a,b=vecs[:2]
+                else:
+                    a,b=[Vec2(state[h][2:4])-Vec2(state[h][:2]) for h in model['handles']]
+                angle=angle_between(a,b)
+                if 'vertexRefs' in model:
+                    angle=min(angle,180-angle) if values[name]<=90 else max(angle,180-angle)
+                if abs(angle-values[name])>.015:
+                    raise ValueError(f"实际斜面夹角 {name} 与参数不一致（{angle:.4f}°）。")
+                measured.append(round(angle,5))
+            handles=model.get('handles') or [ref[0] if isinstance(ref[0],str) else ref[0][0] for ref in model['vertexRefs']]
+            verified_angles.append(dict(parameter=name,beforeDeg=measured[0],afterDeg=measured[1],
+                                        geometryHandles=handles))
+    changed_by_role=Counter()
+    changed_by_view=defaultdict(Counter)
+    for handle,coords in old.items():
+        if any(abs(a-b)>1e-5 for a,b in zip(coords,new[handle],strict=True)):
+            role=new_roles[handle]
+            changed_by_role[role]+=1
+            if view:=metadata.get('geometry_targets',{}).get(handle,{}).get('view'):
+                changed_by_view[view][role]+=1
+    count=sum(changed_by_role[role] for role in DESIGN_TARGETS)
     whole=[row['handle'] for row in callouts if row.get('wholeDimension')]
     bore_results=[]
     for model in (coverage.get('boreModels',[]) if isinstance(coverage,dict) else []):
@@ -532,9 +807,38 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
                     raise ValueError(f'通孔 {name} 的直径或中心未按截面联动。')
                 states.append(dict(diameterMm=diameter,centerSheetMm=center))
             bore_results.append(dict(parameter=name,view=wall,before=states[0],after=states[1]))
+    linkage_audit = {}
+    if isinstance(coverage, dict) and coverage.get('linkageGraph', {}).get('links'):
+        lg = coverage['linkageGraph']
+        moved_handles = {
+            h for h, coords in old.items()
+            if any(abs(a - b) > 1e-5 for a, b in zip(coords, new[h], strict=True))
+        }
+        cross_kinds = {'side_angle_to_main_projection', 'main_to_side_diameter', 'side_to_main_diameter', 'detail_to_main'}
+        cross_total = 0
+        cross_verified = 0
+        for lk in lg['links']:
+            if lk.get('kind') not in cross_kinds:
+                continue
+            cross_total += 1
+            src_v = lk.get('sourceView')
+            dst_v = lk.get('targetView')
+            th = lk.get('targetHandle', '')
+            explicit_moved = any(h in moved_handles for h in th.split(',') if h) if th else False
+            if (src_v in changed_by_view and (dst_v in changed_by_view or explicit_moved)):
+                cross_verified += 1
+        linkage_audit = dict(
+            linkageVerification=dict(
+                totalLinks=len(lg['links']),
+                crossViewLinks=cross_total,
+                crossViewBothMoved=cross_verified,
+            )
+        )
     return dict(changedGeometry=count,boundVertices=len(bindings["bind_vertices"]),boundCircles=len(bindings["bind_circles"]),
+                changedByRole=dict(changed_by_role),changedByView=dict(changed_by_view),
+                hatchChecks=dict(nominal=old_hatches,trial=new_hatches),
                 maxBindingErrorMm=max(err0,err1),diametersBeforeMm=nominal,diametersAfterMm=mutated,
                 verifiedSourceCallouts=len(callouts),changedSourceCallouts=sum(old_callouts[k]['text']!=v['text'] for k,v in new_callouts.items()),
                 verifiedWholeDimensions=len(whole),changedWholeDimensions=sum(old_callouts[k]!=new_callouts[k] for k in whole),
-                verifiedBoreViews=bore_results,
-                **inferred_audit)
+                verifiedBoreViews=bore_results,verifiedAngles=verified_angles,
+                **inferred_audit,**linkage_audit)

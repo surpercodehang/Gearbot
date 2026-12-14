@@ -16,6 +16,7 @@ class Evidence:
     strokes: tuple
     mark: object = None
     retained: tuple = ()
+    witness: object = None
 
 
 def _cell(point):
@@ -221,5 +222,5 @@ def recover_recipe_annotations(builder,views,specs,forbidden):
             # would sit over an extension that the neighboring mark still uses.
             mark=None
         if len(set(strokes))>=2:
-            result[i]=Evidence(strokes,mark,retained)
+            result[i]=Evidence(strokes,mark,retained,entry.mark)
     return result

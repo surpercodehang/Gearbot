@@ -22,11 +22,12 @@ export async function readSettings(appData, bundledSkill) {
     reasoningEffort:process.env.GEARBOT_REASONING_EFFORT || settings.reasoningEffort, turnTimeoutMs:2 * 60 * 60 * 1000 };
 }
 
-export async function loadSkill(selected) {
+export async function loadSkill(selected, defaultReferences=[]) {
   if(typeof selected!=='string' || !isAbsolute(selected))throw new Error('请将技能入口设为 SKILL.md 的绝对路径。');
   const path=await realpath(selected);
-  const [body,files]=await Promise.all([readFile(path,'utf8'),skillSnapshot(path)]);
-  return {path,body,files};
+  const [entry,files,...references]=await Promise.all([readFile(path,'utf8'),skillSnapshot(path),
+    ...defaultReferences.map(name=>readFile(join(dirname(path),'references',name),'utf8'))]);
+  return {path,body:[entry,...references].join('\n\n'),files,defaultReferences};
 }
 
 export async function skillSnapshot(skillPath) {

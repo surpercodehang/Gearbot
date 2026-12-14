@@ -2,11 +2,11 @@
 
 旧版 GearBot 是 Windows 上的工程图与传动系统工作台。项目可以设置默认技能，本轮明确提出的任务优先。PDF 转 DWG 与 MASTA 建模各自维护技能、工具与交付流程。对话支持直接粘贴图片。
 
-- 矢量 PDF 转换为可编辑二维 DWG。参数化流程识别设计尺寸、公差、尺寸线与实际轮廓，生成原生约束和标注，并用独立副本复载验证。更复杂的视图、跨图面绑定和三维实体可按图纸证据补充配方。
+- 矢量 PDF 转换为可编辑二维 DWG，并内置 **6 阶段纯通用参数化流水线**（零单图硬编码）：支持全转曲单笔画字形（Chamfer + p96 Hausdorff）、分段弧组合 `Ø` 符号、堆叠上下限与 `Tol_State` 公差切换、`DIMBREAK` 断口界线续接、分裂引线拼接、600-DPI 缩印多比例推导、Kasa 最小二乘端面圆拟合、主↔侧双向直径/极角/斜面/局部放大跨视图耦合、同视图尺寸链与关联 `HATCH` 剖面线自动升级，以及桌面端 `GearBotDimensionLive.dll` 原生直改实时同步与独立冷重开闭环复核。更复杂的自定义视图或三维实体可按图纸证据补充配方。
 - MASTA 14 建模、复载验证、三维预览和模型版本管理。
 - 对话通过标准输入输出直连 Codex app server，沿用本机 ChatGPT 登录。
 
-[工作台使用说明](使用说明.md) · [二维及三维配方](src/pdf_dwg/配方说明.md) · [AutoCAD 接口](src/skills/pdf-to-dwg/references/autocad-api.md)
+[工作台使用说明](使用说明.md) · [通用参数化引擎架构](src/skills/pdf-to-dwg/references/general-parametric-pipeline.md) · [二维及三维配方](src/pdf_dwg/配方说明.md) · [AutoCAD 接口](src/skills/pdf-to-dwg/references/autocad-api.md)
 
 ## 从源码运行
 

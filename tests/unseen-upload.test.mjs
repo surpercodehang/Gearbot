@@ -38,7 +38,9 @@ test('new PDF uploads infer dimensions without a recipe, including on same-name 
     const {chat}=await (await post(prefix+'/chats',undefined,{'x-gearbot-action':'create'})).json();
     const bytes=await readFile(join(fixtures,kind+'.pdf')),name='本轮新图.pdf';
     await post(prefix+'/files',bytes,{'x-gearbot-file':encodeURIComponent(name)});
-    const stream=await post(prefix+'/chats/'+chat.id+'/turn',JSON.stringify({text:'整图二维参数化',attachments:[name],cadMode:'both'}),{'content-type':'application/json'});
+    const genericOnly=kind==='slot';
+    const stream=await post(prefix+'/chats/'+chat.id+'/turn',JSON.stringify({text:'整图二维参数化',attachments:[name],cadMode:'both',
+      genericOnly:genericOnly||undefined}),{'content-type':'application/json'});
     let state,deliverables=[];
     for await(const line of createInterface({input:Readable.fromWeb(stream.body)})){
       const e=JSON.parse(line);if(e.state)state=e.state;if(e.deliverables)deliverables=e.deliverables;
@@ -50,6 +52,11 @@ test('new PDF uploads infer dimensions without a recipe, including on same-name 
     assert.equal(state,'done',r.parameterError);
     assert.ok(deliverables.some(f=>f.path.endsWith('参数化.dwg')));
     assert.equal(r.sha256,createHash('sha256').update(bytes).digest('hex'));
+    assert.equal(r.genericOnly===true,genericOnly);
+    const logDirectory=(await readdir(join(projectDir,'工作记录'))).find(file=>file.startsWith('运行-'));
+    const audit=(await readFile(join(projectDir,'工作记录',logDirectory,'工具执行.jsonl'),'utf8')).trim().split(/\r?\n/u).map(line=>JSON.parse(line));
+    const call=audit.find(row=>row.event==='toolCall' && row.tool==='convert_pdf_to_dwg');
+    assert.equal(call.genericOnly,genericOnly);
     assert.equal(r.parametric.coverageStats.automaticDiscovery,true);
     assert.deepEqual((await readdir(join(projectDir,'工作文件')).catch(()=>[])).filter(f=>f.endsWith('.json')),[]);
     t.diagnostic((await run('check',fixtures,kind,release)).stdout.trim());

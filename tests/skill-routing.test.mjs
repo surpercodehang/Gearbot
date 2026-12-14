@@ -23,7 +23,7 @@ test('explicit intents override the default in both directions, and direct conve
 });
 
 test('only the matching skill and tools are exposed, including mixed requests',()=>{
-  assert.deepEqual(Object.keys(cadToolForTurn(false).inputSchema.properties),['path','mode','recipe']);
+  assert.deepEqual(Object.keys(cadToolForTurn(false).inputSchema.properties),['path','mode','recipe','genericOnly']);
   assert.ok(cadToolForTurn(true).inputSchema.properties.region);
   for(const route of ['general','dwg','masta','both']){
     const skills=enabledSkills(route);

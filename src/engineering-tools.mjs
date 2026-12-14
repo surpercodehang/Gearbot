@@ -15,8 +15,8 @@ function tool(name, description, properties, required = []) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } };
 }
 export const engineeringTools = [
-  tool('read_cad_recipe_guide','读取 GearBot 的 AutoCAD 知识。recipe 为配方与坐标，api 为已接入的接口，handover 为图纸判读与核对方法。传 example 读取合成配方示例，offset 按字符。',{
-    topic:{type:'string',enum:['recipe','api','handover']},example:{type:'string',enum:[...cadExamples]},offset,
+  tool('read_cad_recipe_guide','读取 GearBot 的 AutoCAD 知识。general 为 6 阶段通用参数化架构，recipe 为配方与坐标，api 为已接入的接口，handover 为图纸判读与核对方法。传 example 读取合成配方示例，offset 按字符。',{
+    topic:{type:'string',enum:['general','recipe','api','handover']},example:{type:'string',enum:[...cadExamples]},offset,
   }),
   tool('inspect_cad_pdf','检查项目 PDF 的指纹、各页纸面坐标、图层线宽、轮廓、已标定剖面和数字文本线索。offset 可翻页，region 可检查局部实际图元。',{
     path:str,page:pdfDwgTool.inputSchema.properties.page,region:pdfDwgTool.inputSchema.properties.region,offset,
@@ -64,8 +64,12 @@ export async function engineeringCall(name, args, { cwd, skillPath, history, sig
         if(!cadExamples.has(args.example))throw new Error('未知 DWG 配方示例。');
         return excerpt(await readFile(join(references,'examples',args.example+'.yaml'),'utf8'));
       }
+      if(args.topic==='general')return excerpt(await readFile(join(references,'general-parametric-pipeline.md'),'utf8'));
       if(args.topic==='api')return excerpt(await readFile(join(references,'autocad-api.md'),'utf8'));
-      if(args.topic==='handover')return excerpt(await readFile(join(references,'handover-checks.md'),'utf8'));
+      if(args.topic==='handover'){
+        const [rules,examples]=await Promise.all(['parametric-modeling.md','handover-checks.md'].map(file=>readFile(join(references,file),'utf8')));
+        return excerpt(rules+'\n\n'+examples);
+      }
       return excerpt(await readFile(join(import.meta.dirname,'pdf_dwg','配方说明.md'),'utf8'));
     }
     case 'inspect_cad_pdf':

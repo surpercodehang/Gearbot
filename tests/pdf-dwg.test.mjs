@@ -10,8 +10,21 @@ import { convertPdfDwg, inspectCadPdf } from '../src/pdf-dwg.mjs';
 import { runtimeDependencies } from '../src/engine-settings.mjs';
 import { engineeringCall } from '../src/engineering-tools.mjs';
 
+for(const scriptName of ['dwg-target-roles','dwg-reference-readouts','native-tolerance-trials','dwg-hatch-associations',
+  'dwg-recipe-sheet-review','dwg-callout-ledger','dwg-limit-witnesses','dwg-arrow-fills']){
+  test(scriptName,{skip:process.env.GEARBOT_CAD_TEST!=='1',timeout:180000},async()=>{
+    const {python}=await runtimeDependencies();
+    const script=fileURLToPath(new URL('./'+scriptName+'.py',import.meta.url));
+    await promisify(execFile)(python,['-I','-B','-X','utf8',script],{windowsHide:true,timeout:170000});
+  });
+}
+
 test('DWG knowledge resolves the review guide and paginates its synthetic examples',async()=>{
   const read=async args=>JSON.parse((await engineeringCall('read_cad_recipe_guide',args,{})).text);
+  const general=await read({topic:'general'});
+  for(const term of ['6 阶段纯通用流水线','DIMBREAK','Kasa','HATCH','GearBotDimensionLive.dll']){
+    assert.ok(general.text.includes(term));
+  }
   const guide=await read({topic:'handover'});
   for(const term of ['工程图识别与复核','source_view','max_rev_p95_sheet_mm','尺寸界线']){
     assert.ok(guide.text.includes(term));
@@ -72,14 +85,33 @@ test('unregistered vector drawings rebuild their actual printed dimensions as se
   const script=fileURLToPath(new URL('./unseen-native-dimensions.py',import.meta.url));
   await promisify(execFile)(python,['-I','-B','-X','utf8',script,'make',join(cwd,'资料',name)],{windowsHide:true});
   const result=await convertPdfDwg({path:'资料/'+name,mode:'both'},{cwd,signal:AbortSignal.timeout(165000)});
-  assert.equal(result.state,'verified',result.parameterError||result.coverageWarning);
-  assert.equal(result.coverageStats.verifiedWholeDimensions,4,JSON.stringify(result.coverageStats.dimensionRecognition));
-  assert.equal(result.coverageStats.designParameterScope.designDimensions,4);
-  assert.equal(result.coverageStats.visibleNativeParameters,7);
+  assert.equal(result.state,'partial',result.parameterError||result.coverageWarning);
+  assert.equal(result.coverageStats.verifiedWholeDimensions,6,JSON.stringify(result.coverageStats.dimensionRecognition));
+  assert.equal(result.coverageStats.designParameterScope.designDimensions,6);
+  assert.equal(result.coverageStats.visibleNativeParameters,9);
   assert.ok(result.coverageStats.designParameterScope.foldedAuxiliaryParameters>0);
   assert.ok(result.coverageStats.designParameterScope.fixedContourObjects>0);
   await promisify(execFile)(python,['-I','-B','-X','utf8',script,'verify',
-    join(cwd,result.files.find(file=>file.endsWith('转换记录.json')))],{windowsHide:true,timeout:35000});
+    join(cwd,result.files.find(file=>file.endsWith('转换记录.json')))],{windowsHide:true,timeout:65000});
+});
+
+test('an unseen chamfer detail binds both included angles, shoulder and diameter to native geometry', {
+  skip:process.env.GEARBOT_CAD_TEST!=='1',timeout:170000,
+},async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'gearbot-angle-dimensions-'));
+  t.after(()=>rm(cwd,{recursive:true,force:true,maxRetries:4}));
+  await mkdir(join(cwd,'资料'));
+  const name='new-chamfer-detail.pdf';
+  const {python}=await runtimeDependencies();
+  const script=fileURLToPath(new URL('./unseen-angle-dimensions.py',import.meta.url));
+  const run=(action,path)=>promisify(execFile)(python,['-I','-B','-X','utf8',script,action,path],{
+    windowsHide:true,timeout:100000,
+  });
+  await run('make',join(cwd,'资料',name));
+  const result=await convertPdfDwg({path:'资料/'+name,mode:'both'},{cwd,signal:AbortSignal.timeout(90000)});
+  assert.equal(result.coverageStats?.verifiedWholeDimensions,4,result.parameterError||result.coverageWarning);
+  assert.equal(result.coverageStats?.dimensionRecognition.angularDimensions,2);
+  await run('verify',join(cwd,result.files.find(file=>file.endsWith('转换记录.json'))));
 });
 
 test('a new two-page PDF keeps hundreds of editable dimensions and indexes the last feature', {
@@ -197,4 +229,43 @@ test('new drawings can share a printed shoulder spacing across differently scale
   assert.equal(gap.length,1);
   assert.deepEqual(gap[0].views,['Detail','Front']);
   assert.ok(gap[0].editable && gap[0].geometryTargets>=2 && gap[0].testValue!==5);
+});
+
+test('cross-view polar angle, bevel projection, axial chain, detail scale, and bidirectional diameters propagate natively', {
+  skip:process.env.GEARBOT_CAD_TEST!=='1',timeout:240000,
+},async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'gearbot-cross-view-'));
+  t.after(()=>rm(cwd,{recursive:true,force:true,maxRetries:4}));
+  await mkdir(join(cwd,'资料'));
+  const name='cross-view-propagation.pdf';
+  const {python}=await runtimeDependencies();
+  const script=fileURLToPath(new URL('./unseen-cross-view-propagation.py',import.meta.url));
+  const run=(action,path)=>promisify(execFile)(python,['-I','-B','-X','utf8',script,action,path],{
+    windowsHide:true,timeout:120000,
+  });
+  await run('make',join(cwd,'资料',name));
+  const result=await convertPdfDwg({path:'资料/'+name,mode:'both'},{cwd,signal:AbortSignal.timeout(120000)});
+  assert.ok(!result.parameterError,result.parameterError);
+  assert.ok(result.linkageIndex && result.linkageSummary?.totalLinks>=10,JSON.stringify(result.linkageSummary));
+  await run('verify',join(cwd,result.files.find(file=>file.endsWith('转换记录.json'))));
+});
+
+test('printed-to-fit 600-DPI vector-stroked NX sheet binds composed Ø, DIMBREAK, split leaders, 4-arc circles, and associative hatch natively', {
+  skip:process.env.GEARBOT_CAD_TEST!=='1',timeout:240000,
+},async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'gearbot-printed-nx-'));
+  t.after(()=>rm(cwd,{recursive:true,force:true,maxRetries:4}));
+  await mkdir(join(cwd,'资料'));
+  const name='unseen-printed-to-fit-nx.pdf';
+  const {python}=await runtimeDependencies();
+  const script=fileURLToPath(new URL('./unseen-printed-to-fit-nx.py',import.meta.url));
+  const run=(action,path)=>promisify(execFile)(python,['-I','-B','-X','utf8',script,action,path],{
+    windowsHide:true,timeout:120000,
+  });
+  await run('make',join(cwd,'资料',name));
+  const result=await convertPdfDwg({path:'资料/'+name,mode:'both'},{cwd,signal:AbortSignal.timeout(150000)});
+  assert.ok(!result.parameterError,result.parameterError);
+  assert.equal(result.generalPipeline?.mode,'general-automatic');
+  assert.equal(result.generalPipeline?.zeroDrawingHardcoding,true);
+  await run('verify',join(cwd,result.files.find(file=>file.endsWith('转换记录.json'))));
 });

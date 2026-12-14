@@ -37,7 +37,7 @@ export function selectCadVersions(attempts,mentioned) {
   const selected=new Map();
   for (const attempt of attempts) {
     const {args,result}=attempt;
-    const key=JSON.stringify([result.sha256,args.mode,args.page??null,args.region??null]);
+    const key=JSON.stringify([result.sha256,args.mode,args.page??null,args.region??null,args.genericOnly===true]);
     const stats=result.coverageStats;
     const verified=result.state==='verified' || (args.mode==='solid' && result.parameterCount>0 && !result.coverageWarning);
     const selection=stats?.annotationSelection;

@@ -5,9 +5,10 @@ import math
 import re
 
 from ezdxf.path import make_path
+from geometry_roles import register_target
 
 
-def source_chains(space, box, weights, scale, min_span, snap):
+def source_chains(space, box, weights, scale, min_span, snap, excluded=()):
     """Select connected outline strokes, keeping disconnected labels and hatching out."""
     rows, parent, buckets = [], [], defaultdict(list)
     def root(i):
@@ -16,6 +17,8 @@ def source_chains(space, box, weights, scale, min_span, snap):
             i = parent[i]
         return i
     for ent in space.query("LINE LWPOLYLINE ARC SPLINE"):
+        if ent.dxf.handle in excluded:
+            continue
         if (ent.dxf.layer.startswith(("Defpoints","PARAM_")) or ent.dxf.get("lineweight",-1) not in weights
                 or ent.dxf.get("true_color",None)==0xff0000 or ent.dxf.get("color",256)==1):
             continue
@@ -174,7 +177,7 @@ def station_map(support, datum, scale, label, axis, mirror, marks, spans, tolera
     return coordinate
 
 
-def bind_source_profiles(builder,pages,regions):
+def bind_source_profiles(builder,pages,regions,excluded=()):
     names,mutations,coverage=[],{},[]
     existing=set(builder.env)
     for z in regions:
@@ -198,7 +201,7 @@ def bind_source_profiles(builder,pages,regions):
         witnesses=[(x+page["x"],y) for x,y in points]
         support=[[],[]]
         selected=[]
-        for group in source_chains(builder.msp,box,z["lineweights"],scale,z.get("minSpanMm",2.5),snap):
+        for group in source_chains(builder.msp,box,z["lineweights"],scale,z.get("minSpanMm",2.5),snap,excluded):
             sides=[[],[]]
             for _,pts,closed in group:
                 for a,b in zip(pts,pts[1:]+(pts[:1] if closed else [])):
@@ -256,6 +259,7 @@ def bind_source_profiles(builder,pages,regions):
                                   for token in re.findall(r"[A-Za-z_]\w*",coord))
             handle=builder.add_param_polyline(local,ox,oy,scale,anchor,closed=closed,lineweight=ent.dxf.lineweight)
             dest=builder.doc.entitydb[handle]
+            register_target(builder, handle, label, {})
             for attr in ("color","true_color","linetype"):
                 if ent.dxf.hasattr(attr):dest.dxf.set(attr,ent.dxf.get(attr))
             builder.msp.delete_entity(ent)

@@ -28,6 +28,10 @@ test('CAD retries prefer verified drawing dimensions within each requested scope
   const better=attempt('better.dwg','verified',24,82);
   const failed=attempt('failed.dwg','partial',0,0);
   const detail=attempt('detail.dwg','verified',4,8,1);
+  const universal=attempt('universal.dwg','partial',3,7);
+  universal.args.genericOnly=true;
+  const defaultRetry={...better,args:{...better.args,genericOnly:false}};
   assert.deepEqual(selectCadVersions([first,better,failed,detail],new Set(['first.dwg','failed.dwg'])),[better,detail]);
+  assert.deepEqual(selectCadVersions([first,universal,defaultRetry],new Set()),[defaultRetry,universal]);
   assert.deepEqual(selectCadVersions([failed],new Set()),[failed]);
 });

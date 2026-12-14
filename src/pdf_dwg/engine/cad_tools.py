@@ -33,8 +33,13 @@ CAD_DIR, CAD_SERIES = cad_installation()
 ACCORE_EXE = str(CAD_DIR / "accoreconsole.exe")
 
 
+def _data_root():
+    override = os.getenv("GEARBOT_DATA_DIR")
+    return Path(override) if override else Path(os.environ["LOCALAPPDATA"]) / "GearBot"
+
+
 def run_accore(input_drawing, script_path, log_path, timeout=300, extra_env=None):
-    profile = Path(os.environ["LOCALAPPDATA"]) / "GearBot/CadProfile"
+    profile = _data_root() / "CadProfile"
     command = [ACCORE_EXE, "/i", str(input_drawing), "/s", str(script_path),
                "/isolate", "GearBotPdfDwg", str(profile)]
     with Path(log_path).open("wb") as log:
@@ -58,7 +63,7 @@ def ensure_engine_dll(desktop=False):
     sdk = [CAD_DIR / n for n in ("acdbmgd.dll", "accoremgd.dll", "acmgd.dll")]
     variant=b"desktop" if desktop else b"worker"
     key = hashlib.sha256(b"".join(p.read_bytes() for p in sources) + runtime_config + str(sdk[0].stat().st_mtime_ns).encode()+variant).hexdigest()[:20]
-    cache = Path(os.environ["LOCALAPPDATA"]) / "GearBot/CadEngine" / key
+    cache = _data_root() / "CadEngine" / key
     dll = cache / ("GearBotDimensionLive.dll" if desktop else "ParametricEngine.dll")
     if dll.is_file():
         return dll

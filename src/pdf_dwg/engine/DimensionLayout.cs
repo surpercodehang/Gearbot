@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices.Core;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
@@ -403,16 +404,34 @@ public partial class ParametricEngine
         return moved;
     }
 
-    private static int[] LayoutDimensionReadouts(Database db, Transaction t, bool adjust = true)
+    private static int[] LayoutDimensionReadouts(Database db, Transaction t, bool adjust = true, bool skipPendingGuides = false)
     {
+        GuideMap dimGuides = null;
+        if (skipPendingGuides)
+        {
+            string metaJson = ReadMetadataJson(db, t);
+            if (!string.IsNullOrEmpty(metaJson))
+                using (JsonDocument jdoc = JsonDocument.Parse(metaJson))
+                    dimGuides = LoadGuideMap(jdoc.RootElement);
+        }
         var scene = new ReadoutScene(db,t);
         var moved = new HashSet<ObjectId>();
+        int pending = 0;
+        if (skipPendingGuides)
+        {
+            foreach (Dimension dim in scene.Dimensions)
+                if (IsGuidePending(db, t, dim, dimGuides)) pending++;
+            if (pending > 0)
+                return new[] {scene.Dimensions.Count,0,0,pending};
+        }
         if (adjust)
             for (int pass=0; pass<2; pass++)
             {
                 bool any=false;
                 foreach (Dimension dim in scene.Dimensions)
+                {
                     if (ArrangeReadout(dim,t,scene)) { any=true; moved.Add(dim.ObjectId); }
+                }
                 if (!any) break;
             }
         var remaining = new List<string>();
@@ -420,7 +439,7 @@ public partial class ParametricEngine
             if (AnnotationCollisions(dim,t,scene.Nearby(dim,0))>0) remaining.Add(dim.Handle.ToString());
         if (remaining.Count>0 && !adjust)
             Application.DocumentManager.MdiActiveDocument.Editor.WriteMessage("\nGBDIM_OVERLAPS {0}\n",String.Join(",",remaining));
-        return new[] {scene.Dimensions.Count,moved.Count,remaining.Count};
+        return new[] {scene.Dimensions.Count,moved.Count,remaining.Count,pending};
     }
 
     [CommandMethod("GBDIMLAYOUT")]

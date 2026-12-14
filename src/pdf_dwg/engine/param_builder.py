@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import ENGINE_DIR
 from .cad_tools import ACCORE_EXE, ensure_engine_dll, run_accore
+from geometry_roles import classify_entity
 import ezdxf
 from ezdxf.entities import factory
 from ezdxf.lldxf.extendedtags import ExtendedTags
@@ -46,9 +47,9 @@ def is_parametric(expr: Any) -> bool:
 
 
 def fmt_num(v: float) -> str:
-    if abs(v) < 1e-10:
+    if abs(v) < 1e-12:
         return "0"
-    return f"{v:.8f}".rstrip("0").rstrip(".")
+    return f"{v:.12f}".rstrip("0").rstrip(".")
 
 
 class ParametricDrawingBuilder:
@@ -71,6 +72,7 @@ class ParametricDrawingBuilder:
             "tolerances": [],
             "dim_tol_bindings": [],
             "dim_text_positions": [],
+            "dim_guides": {},
             "views": {},
             "part_3d": {},
         }
@@ -667,6 +669,8 @@ class ParametricDrawingBuilder:
         lineweight: int = 30,
         linetype: Optional[str] = None,
         color: Optional[int] = None,
+        invisible: bool = False,
+        dimension_guide: bool = False,
         bind: bool = True,
     ) -> str:
         ax, ay = anchor
@@ -683,6 +687,8 @@ class ParametricDrawingBuilder:
             attribs["linetype"] = linetype
         if color is not None:
             attribs["color"] = color
+        if invisible:
+            attribs["invisible"] = 1
         c = self.msp.add_circle((ax + cxv, ay + cyv), dv / 2.0, dxfattribs=attribs)
         h = c.dxf.handle
         if bind:
@@ -690,6 +696,7 @@ class ParametricDrawingBuilder:
                 "handle": h, "ax": ax, "ay": ay,
                 "cx_expr": cxe, "cy_expr": cye, "cx_val": cxv, "cy_val": cyv,
                 "dia_expr": de, "dia_val": dv,
+                "dimensionGuide": dimension_guide,
             })
         return h
 
@@ -765,6 +772,7 @@ class ParametricDrawingBuilder:
         dimension_guide: bool = False,
         decimal_separator: str = ".",
         nominal_deviation_prefix: Optional[str] = None,
+        suppress_extensions: bool = False,
     ) -> str:
         ax, ay = anchor
         vx1, fx1 = self._sheet_coord_and_expr(p1_spec[0], ox, scale, ax)
@@ -806,6 +814,8 @@ class ParametricDrawingBuilder:
             dim_ov["dimtofl"] = int(dimtofl)
         if text_only:
             dim_ov.update(dimsd1=1, dimsd2=1, dimse1=1, dimse2=1, dimasz=0)
+        if suppress_extensions:
+            dim_ov.update(dimse1=1, dimse2=1)
         tol_rec = self.tol_vars.get(tol_param) if tol_param else None
         if tol_rec is not None:
             m_cur = self.env[tol_rec["value_var"]]
@@ -868,6 +878,7 @@ class ParametricDrawingBuilder:
             "dimensionGuide": text_only or dimension_guide,
         })
         dim_handle = dim_obj.dimension.dxf.handle
+        self.metadata.setdefault("dim_guides", {})[dim_handle] = gh
         if text_pos is not None:
             tvx, _ = self._sheet_coord_and_expr(text_pos[0], ox, scale, ax)
             tvy, _ = self._sheet_coord_and_expr(text_pos[1], oy, scale, ay)
@@ -895,6 +906,7 @@ class ParametricDrawingBuilder:
                 "param": tol_param,
                 "tol_mode": tol_rec["tol_mode"],
                 "tol_display": tol_display,
+                "tolerance_digits": dimtdec if dimtdec is not None else dimdec,
                 "value_var": tol_rec["value_var"],
             }
             if tol_rec["tol_mode"] == "limits":
@@ -912,29 +924,88 @@ class ParametricDrawingBuilder:
 
     def add_radial_dimension(self, kind, circle, location, scale, *, angle=-45.0,
                              text="<>", dimtxt=1.6, dimasz=1.1, dimdec=2,
-                             basic=False, layer="PARAM_DIM"):
+                             basic=False, layer="PARAM_DIM",
+                             dimtmove=None, dimcen=None, text_pos=None,
+                             tol_param=None, dimtdec=None, tol_display="deviation",
+                             nominal_deviation_prefix=None, decimal_separator="."):
         """Associate a native radius or diameter dimension with a CAD circle."""
         overrides={"dimlfac":1/scale,"dimtxt":dimtxt,"dimasz":dimasz,"dimdec":dimdec,
-                   "dimzin":0,"dimtih":1,"dimtoh":1,"dimtofl":0,"dimdsep":ord("."),
-                   "dimgap":dimtxt*(-.32 if basic else .35)}
+                   "dimzin":0,"dimtih":1,"dimtoh":1,"dimtofl":0,"dimdsep":ord(decimal_separator),
+                   "dimgap":dimtxt*(-.32 if basic else .35),
+                   "dimclrd":7,"dimclre":7,"dimclrt":7}
+        if dimtmove is not None:
+            overrides["dimtmove"] = int(dimtmove)
+        if dimcen is not None:
+            overrides["dimcen"] = float(dimcen)
         if any("\u4e00"<=char<="\u9fff" for char in text):overrides["dimtxsty"]="GB_ZH"
+        tol_rec = self.tol_vars.get(tol_param) if tol_param else None
+        if tol_rec is not None and nominal_deviation_prefix is None:
+            m_cur = self.env[tol_rec["value_var"]]
+            tol_plus = tol_rec["max"] - m_cur
+            tol_minus = m_cur - tol_rec["min"]
+            if tol_display == "deviation":
+                overrides["dimtol"] = 1
+                overrides["dimlim"] = 0
+            else:
+                overrides["dimlim"] = 1
+                overrides["dimtol"] = 0
+            overrides["dimtp"] = float(tol_plus)
+            overrides["dimtm"] = float(tol_minus)
+            overrides["dimtdec"] = dimtdec if dimtdec is not None else dimdec
+            overrides["dimtzin"] = 0
+            overrides["dimtfac"] = 0.85
+            overrides["dimtolj"] = 1
+            if text != "<>":
+                overrides["dimpost"] = text
+                text = "<>"
         create=self.msp.add_diameter_dim if kind=="diameter" else self.msp.add_radius_dim
         dim=create(center=tuple(circle.dxf.center)[:2],radius=circle.dxf.radius,angle=angle,location=location,
                    text=text,dimstyle="PARAM_DIMSTYLE",override=overrides,dxfattribs={"layer":layer})
         dim.render()
         entity=dim.dimension
+        if text_pos is not None:
+            entity.dxf.text_midpoint = (float(text_pos[0]), float(text_pos[1]), 0.0)
+            entity.dxf.dimtype = int(entity.dxf.dimtype) | 128
+            self.metadata["dim_text_positions"].append({
+                "handle": entity.dxf.handle,
+                "x": round(float(text_pos[0]), 6),
+                "y": round(float(text_pos[1]), 6),
+            })
         xdict=entity.new_extension_dict()
         handle=self.doc.entitydb.next_handle()
+        cx, cy = circle.dxf.center.x, circle.dxf.center.y
         tags=[(0,"DIMASSOC"),(5,handle),(102,"{ACAD_REACTORS"),(330,xdict.handle),(102,"}"),
               (330,xdict.handle),(100,"AcDbDimAssoc"),(330,entity.dxf.handle),(90,2),(70,0),(71,0),
               (1,"AcDbOsnapPointRef"),(72,3),(331,circle.dxf.handle),(73,2),(91,0),
-              (40,0.0),(10,0.0),(20,0.0),(30,0.0),(75,0)]
+              (40,0.0),(10,cx),(20,cy),(30,0.0),(75,0)]
         assoc=factory.load(ExtendedTags.from_text("".join(f"{k}\n{v}\n" for k,v in tags)),self.doc)
         self.doc.entitydb.add(assoc)
         self.doc.objects.add_object(assoc)
         xdict.dictionary["ACAD_DIMASSOC"]=assoc
         circle.append_reactor_handle(handle)
         entity.append_reactor_handle(handle)
+        if tol_rec is not None:
+            binding = {
+                "handle": entity.dxf.handle,
+                "param": tol_param,
+                "tol_mode": tol_rec["tol_mode"],
+                "tol_display": tol_display,
+                "tolerance_digits": dimtdec if dimtdec is not None else dimdec,
+                "value_var": tol_rec["value_var"],
+            }
+            if tol_rec["tol_mode"] == "limits":
+                binding["max_var"] = tol_rec["max_var"]
+                binding["min_var"] = tol_rec["min_var"]
+            else:
+                binding["nom_var"] = tol_rec["nom_var"]
+                binding["es_var"] = tol_rec["es_var"]
+                binding["ei_var"] = tol_rec["ei_var"]
+                if nominal_deviation_prefix is not None:
+                    binding["nominal_deviation"] = dict(
+                        prefix=nominal_deviation_prefix, digits=dimdec,
+                        tolerance_digits=dimtdec if dimtdec is not None else dimdec,
+                        separator=decimal_separator, radial=(kind != "diameter"))
+            self.metadata["dim_tol_bindings"].append(binding)
         return entity.dxf.handle
 
     def _attach_angular_dimassoc(self, dim_ent, guide1, guide2):
@@ -978,6 +1049,11 @@ class ParametricDrawingBuilder:
         dimtmove: Optional[int] = None,
         dimtofl: Optional[int] = None,
         basic: bool = False,
+        deviation_param: Optional[str] = None,
+        tolerance_digits: int = 0,
+        dimension_guide: bool = False,
+        decimal_separator: str = ".",
+        nominal_deviation_prefix: str = "",
     ) -> str:
         ax, ay = anchor
         pts_info = []
@@ -1001,7 +1077,7 @@ class ParametricDrawingBuilder:
             "dimtoh": 1,
             "dimadec": dimadec,
             "dimazin": 0,
-            "dimdsep": ord("."),
+            "dimdsep": ord(decimal_separator),
             "dimclrd": 7,
             "dimclre": 7,
             "dimclrt": 7,
@@ -1036,13 +1112,27 @@ class ParametricDrawingBuilder:
                 "handle": gh, "edge": 0, "endpoint": 0,
                 "ax": ax, "ay": ay, "vx": pts_info[ia][2], "vy": pts_info[ia][3],
                 "fx": pts_info[ia][4], "fy": pts_info[ia][5],
+                "dimensionGuide": dimension_guide,
             })
             self.bind_vertices.append({
                 "handle": gh, "edge": 0, "endpoint": 1,
                 "ax": ax, "ay": ay, "vx": pts_info[ib][2], "vy": pts_info[ib][3],
                 "fx": pts_info[ib][4], "fy": pts_info[ib][5],
+                "dimensionGuide": dimension_guide,
             })
-        return dim_obj.dimension.dxf.handle
+        handle = dim_obj.dimension.dxf.handle
+        self.metadata.setdefault("dim_angular_guides", {})[handle] = [g1.dxf.handle, g2.dxf.handle]
+        if deviation_param is not None:
+            record = self.tol_vars[deviation_param]
+            self.metadata["dim_tol_bindings"].append(dict(
+                handle=handle,param=deviation_param,tol_mode="deviation",tol_display="deviation",
+                value_var=record["value_var"],nom_var=record["nom_var"],es_var=record["es_var"],ei_var=record["ei_var"],
+                nominal_deviation=dict(prefix=nominal_deviation_prefix,digits=dimadec,tolerance_digits=tolerance_digits,
+                                       separator=decimal_separator,angular=True)))
+        elif dimension_guide:
+            self.metadata.setdefault("readout_precisions",[]).append(
+                dict(handle=handle,digits=dimadec,angular_guides=[g1.dxf.handle,g2.dxf.handle]))
+        return handle
 
     def build(self, out_dir: Path, name: str, timeout: Optional[int] = None) -> Tuple[Path, Path, str]:
         if timeout is None:
@@ -1060,8 +1150,16 @@ class ParametricDrawingBuilder:
         log = out_dir / f"{name}_build.log"
 
         self.doc.saveas(prep_dxf)
+        target_roles = {}
+        for binding in (*self.bind_vertices, *self.bind_circles):
+            handle = binding["handle"]
+            if binding.get("dimensionGuide") or binding.get("auxiliaryGeometry"):
+                target_roles[handle] = "guide"
+            elif handle not in target_roles:
+                target_roles[handle] = classify_entity(self.doc.entitydb[handle], self.metadata)
         spec_data = {
             "vars": self.vars_list,
+            "target_roles": target_roles,
             "bind_vertices": self.bind_vertices,
             "bind_circles": self.bind_circles,
             "hatches": self.hatches,
@@ -1137,7 +1235,7 @@ def cold_reload_mutate(
     extra_env = {"GEARBOT_CAD_BATCH":"1"}
     if load_live_sync:
         extra_env["GEARBOT_VERIFY_LIVE"]="1"
-    if (run_paramsync or load_live_sync) and len(mutations)>32:
+    if (run_paramsync or load_live_sync) and len(mutations)>80:
         edits = out_dwg.with_suffix(".edits.json")
         edits.write_text(json.dumps(mutations,allow_nan=False),encoding="utf-8")
         extra_env["GEARBOT_CAD_EDITS"] = str(edits)
@@ -1146,6 +1244,7 @@ def cold_reload_mutate(
         for k, v in mutations.items():
             lines.append(f'(command "_.-PARAMETERS" "_Edit" "{k}" "{fmt_num(v)}")')
     if run_paramsync:
+        lines.append('(command "_.DIMREGEN")')
         lines.append("PARAMSYNC")
     lines.extend([
         '(command "_.DIMREGEN")',

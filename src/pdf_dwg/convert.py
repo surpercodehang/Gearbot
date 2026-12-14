@@ -22,12 +22,14 @@ from engine.compiler import compile_spec
 from engine.geometry_audit import _geometry_residual_gate
 from engine.param_builder import cold_reload_mutate, eval_expr
 from features import bind_features, build_features, feature_candidates, geometry_changes
-from binding_index import parameter_index, write_index
+from binding_index import parameter_index, write_index, write_linkage_index
 from inferred_features import discover, scale_notes
 from source_profiles import bind_source_profiles
 from source_readouts import search_text_commands, search_text_matches, verify_search_text_log
-from dimension_review import FullSheetReviewRequired, write_dimension_review
+from dimension_review import FullSheetReviewRequired, inspect_recipe_sheet, match_recipe_readouts, write_dimension_review
+from tolerance_trials import verify_tolerance_edits
 from drawing_topology import dense_sheet_pages
+from pipeline_spec import summarize_pipeline_capabilities
 
 
 def local_path(path):
@@ -97,6 +99,12 @@ def import_pdf(source, target):
         if current <= previous and (p["paths"] or p["words"] or p["rasters"]):
             raise ValueError(f'第 {p["page"]} 页导入后未得到 CAD 实体。')
         previous = current
+    if any(not p["scaleNotes"] for p in pages) and (job / "raw.dxf").is_file():
+        from stroke_readouts import stroked_scale_notes
+        raw_space = ezdxf.readfile(job / "raw.dxf").modelspace()
+        for p in pages:
+            if not p["scaleNotes"]:
+                p["scaleNotes"] = stroked_scale_notes(raw_space, p)
     return pages
 
 
@@ -200,8 +208,8 @@ def inspect_source(raw, pages, digest, options):
     start = options.get("offset",0)
     by_layer = collections.Counter((e.dxf.layer, e.dxftype(), e.dxf.get("lineweight",-1)) for e in space)
     result = dict(sha256=digest, pages=pages, total=len(candidates), offset=start,
-                matchedRecipe=(preset.get("title") or preset.get("project",{}).get("name")) if preset else None,
-                hasSolidRecipe=bool(preset and preset.get("part_3d")),
+                matchedRecipe=preset.get("title") or preset.get("project",{}).get("name") if preset else None,
+                hasSolidRecipe=bool((preset or {}).get("part_3d")),
                 layers=[dict(layer=k[0],entity=k[1],lineweight=k[2],count=n) for k,n in by_layer.most_common(60)],
                 features=[dict(page=page,kind=kind,boundsMm=bounds,layer=ents[0].dxf.layer,
                                lineweight=ents[0].dxf.get("lineweight",-1), points=pts[:12])
@@ -299,9 +307,8 @@ def verified_recipe(digest):
         path = catalog / "recipes" / (digest + suffix)
         if path.is_file():
             recipe = parse(path.read_text("utf-8-sig"))
-            if not isinstance(recipe, dict) or recipe.get("source_sha256") != digest:
-                raise ValueError("配方库中的 SHA-256 与当前 PDF 不一致。")
-            return recipe
+            if recipe and recipe.get("source_sha256") == digest:
+                return recipe
     return None
 
 
@@ -337,17 +344,28 @@ def extend_recipe(profile,custom,options):
 
 def parameterize(raw, pages, target, digest, options, search_text=()):
     job = Path.cwd()
-    options={**region_catalog(digest),**options}
-    preset=verified_recipe(digest)
+    generic_only=options.get("genericOnly",False)
+    if generic_only and (options.get("recipe") or options["mode"]!="both"):
+        raise ValueError("纯通用流程用于二维参数化且不接受专用配方。")
+    options={**({} if generic_only else region_catalog(digest)),**options}
+    preset=None if generic_only else verified_recipe(digest)
     profile=preset
     if options.get("recipe"):
         custom = json.loads(Path(options["recipe"]).read_text("utf-8-sig"))
         if custom.get("source_sha256") != digest:
             raise ValueError("参数配方与本次 PDF 的 SHA-256 不一致。")
         if custom.get("extends_builtin"):
-            if profile is None:
-                raise ValueError("配方库中没有与本图匹配的基础配方。")
+            if not profile or profile["source_sha256"]!=digest:
+                raise ValueError("本图未匹配要扩展的内置配方。")
             extend_recipe(profile,custom,options)
+        elif custom.get("extend_automatic"):
+            if set(custom)-{"source_sha256","extend_automatic","profile_regions","outline_regions"}:
+                raise ValueError("自动增补配方仅接受 profile_regions 和 outline_regions。")
+            for key,dest in (("profile_regions","profiles"),("outline_regions","outline_regions")):
+                if key in custom:
+                    options[dest]=list(options.get(dest,[]))+list(custom[key])
+            options["extend_automatic"]=True
+            profile=None
         elif custom.get("geometry_regions_only"):
             if set(custom)-{"source_sha256","geometry_regions_only","profile_regions","outline_regions"}:
                 raise ValueError("测量视图配方只接受已标定的轮廓区域。")
@@ -356,16 +374,17 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
                     if preset and key=="profile_regions":
                         profile.setdefault(key,[]).extend(custom[key])
                     else:
-                        options[dest]=list(options.get(dest,[]))+custom[key]
+                        options[dest]=(options.get(dest,[]) if profile and profile["source_sha256"]==digest else [])+custom[key]
+            if not profile or profile["source_sha256"]!=digest:profile=None
         else:
-            if (profile and not options.get("page") and custom.get("coverage_mode")!="recipe_only"
+            if (profile and profile["source_sha256"]==digest and not options.get("page") and custom.get("coverage_mode")!="recipe_only"
                     and ({p["name"] for p in profile["params"]}-{p["name"] for p in custom.get("params",[])}
                          or (options["mode"]=="solid" and not custom.get("part_3d")))):
                 raise ValueError("整图已有经验证的完整配方。请使用 extends_builtin 增加尺寸和几何，以保留原有公差及三维特征。")
             profile=custom
         if profile and not profile.get("verify",{}).get("geometry_audit"):
             raise ValueError("本图配方需要指定 verify.geometry_audit，用原图轮廓核对名义几何。")
-    elif options.get("page"):
+    elif not profile or digest != profile["source_sha256"] or options.get("page"):
         profile = None
     for zone in [*options.get("profiles",[]),*options.get("outline_regions",[])]:
         if not (re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,35}",zone.get("name",""))
@@ -378,6 +397,7 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
     if profile:
         if options["mode"] != "solid":
             profile.pop("part_3d",None)
+        review,reserved,source_labels=inspect_recipe_sheet(ezdxf.readfile(raw).modelspace(),pages,options)
         raw = profile_input(raw)
         profile["project"] = dict(anchor=profile["project"]["anchor"], raw_dxf=str(raw), out_dir=str(job), out_name="param")
         mutations = profile["verify"]["mutations"]
@@ -385,20 +405,20 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
             raise ValueError("参数配方需要有效的数值改参复载测试。")
         spec = job / "job.yaml"
         spec.write_text(yaml.safe_dump(profile,allow_unicode=True),encoding="utf-8")
-        extension={**options}
+        extension={**options,"skip_handles":reserved}
         if "profile_regions" in profile:
             extension["profiles"]=profile["profile_regions"]
         if "outline_regions" in profile:
             extension["outline_regions"]=profile["outline_regions"]
         def supplement(builder):
             if profile.get("coverage_mode")!="recipe_only":return bind_features(builder,pages,extension)
-            names,edits,views=bind_source_profiles(builder,pages,profile.get("profile_regions",[]))
+            names,edits,views=bind_source_profiles(builder,pages,profile.get("profile_regions",[]),reserved)
             return names,edits,dict(detected=0,bound=[],profiles=views)
-        product = compile_spec(spec,lang="en",supplement=supplement,search_text=search_text)
+        product = compile_spec(spec,lang="en",supplement=supplement,search_text=search_text,annotation_handles=reserved)
         if profile.get("part_3d"):
             solid_error = product["solid_setup_error"]
         dwg, dxf = product["out_dwg"], product["out_dxf"]
-        audit = _geometry_residual_gate(raw,dxf,profile)
+        audit = _geometry_residual_gate(raw,dxf,profile,annotation_handles=reserved)
         if not audit["pass"]:
             failed_view = next(region for region in audit.get("regions", [audit]) if not region["pass"])
             detail = failed_view.get("reason", "参数化轮廓与原图的几何偏差超限")
@@ -419,11 +439,14 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
         coverage["recipeMarks"]=profile.get("source_marks",{})
         coverage["sourceRounds"]=product["source_rounds"]
         coverage["sourceCallouts"]=product["source_callouts"]
+        coverage["dimensionReview"]=review
+        coverage["annotationSourceHandles"]=sorted(reserved)
         coverage["recipeReadouts"]=product["recipe_readouts"]
         coverage["pdfSearchTextHandles"]=product["search_text_handles"]
     else:
-        options["automatic"]=not (options.get("recipe") or options.get("profiles") or options.get("outline_regions")
-                                  or options.get("basicFallback"))
+        options["automatic"]=bool(options.get("extend_automatic")) or not (
+            options.get("recipe") or options.get("profiles") or options.get("outline_regions")
+            or options.get("basicFallback"))
         dwg, dxf, parameters, mutations, coverage = build_features(raw, pages, options, search_text)
         audit = None
     moved = job / "changed.dxf"
@@ -435,6 +458,9 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
     if not checks["changedGeometry"]:
         raise ValueError("改参后没有测到实际轮廓变化。")
     parameters,table,stats=parameter_index(bindings,coverage,parameters,mutations,pages)
+    stats['changedByRole']=checks['changedByRole']
+    stats['changedByView']=checks['changedByView']
+    stats['hatchChecks']=checks['hatchChecks']
     recipe_readouts=coverage.get('recipeReadouts', {})
     stats['readoutReplacement']=dict(
         hiddenPdfSearchText=len(coverage['pdfSearchTextHandles']),
@@ -456,34 +482,50 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
         if not native.is_file():
             raise ValueError('AutoCAD 直接改参未生成复核文件。')
         direct=geometry_changes(dxf,native,coverage,bindings,mutations)
+        stats['hatchChecks']['nativeEdit']=direct['hatchChecks']['trial']
         stats['readoutLayout']['nativeEdit']=saved_readout_layout(job/'native-edit.dwg','verify-direct-readouts')
-        stats['nativeEditChecks']=dict(controls=len(mutations),readouts=direct['verifiedSourceCallouts'],
+        stats['nativeEditChecks']=dict(controls=len(mutations),combined=True,readouts=direct['verifiedSourceCallouts'],
                                        changedReadouts=direct['changedSourceCallouts'])
+        if direct['verifiedAngles']:
+            stats['nativeEditChecks']['angles']=len(direct['verifiedAngles'])
         counts=dict(whole=sum(bool(row.get('wholeDimension')) for row in callouts),
                     grouped=sum(bool(row.get('selectionGroup')) and not row.get('wholeDimension') for row in callouts))
         stats['annotationSelection']={**counts,'readoutOnly':len(callouts)-sum(counts.values())}
     callout_names={row['parameter'] for row in coverage.get('sourceCallouts',[])}
     model_controls={row['name'] for row in table if row['geometryTargets']}
-    if callout_names-model_controls:
-        raise ValueError('图纸标注缺少实际轮廓约束：'+', '.join(sorted(callout_names-model_controls)))
+    stats['pendingGeometryControls']=sorted(set(stats['pendingGeometryControls']) | (callout_names-model_controls))
+    stats['pendingCalloutViews']=[dict(parameter=row['parameter'],view=row['view'],handle=row['handle'])
+                                  for row in callouts if row.get('viewGeometryTargets')==0]
+    stats['toleranceTrials']=verify_tolerance_edits(dwg,dxf,bindings,coverage,job)
     if callout_names:
-        stats['verifiedSourceCallouts']=checks['verifiedSourceCallouts']
-        stats['changedSourceCallouts']=checks['changedSourceCallouts']
-        stats['verifiedWholeDimensions']=checks['verifiedWholeDimensions']
-        stats['changedWholeDimensions']=checks['changedWholeDimensions']
+        measured=[row for row in callouts if row['parameter'] in model_controls and row.get('viewGeometryTargets',1)>0]
+        stats['verifiedSourceCallouts']=len(measured)
+        stats['changedSourceCallouts']=sum(row['before']['text']!=row['after']['text'] for row in measured)
+        stats['verifiedWholeDimensions']=sum(bool(row.get('wholeDimension')) for row in measured)
+        stats['linkedReferenceReadouts']=sum(bool(row.get('referenceOnly')) for row in measured)
+        stats['changedWholeDimensions']=sum(row['before']!=row['after'] for row in measured if row.get('wholeDimension'))
         with (target/'图面标注复核.csv').open('w',encoding='utf-8-sig',newline='') as output:
             writer=csv.writer(output)
             writer.writerow(['原图视图','参数名','图面名义显示','复载试改显示','关联几何对象数','尺寸对象句柄','选择范围'])
             index={row['name']:row for row in table}
             for row in coverage['sourceCallouts']:
                 writer.writerow([row['view'],row['parameter'],row['before']['text'],row['after']['text'],
-                                 index[row['parameter']]['geometryTargets'],row['handle'],
+                                 row.get('viewGeometryTargets',index[row['parameter']]['geometryTargets']),row['handle'],
                                  '整条尺寸' if row.get('wholeDimension') else
                                  '标注组' if row.get('selectionGroup') else '读数，需复核引线'])
     if 'dimensionReview' in coverage:
+        if profile:
+            match_recipe_readouts(coverage['dimensionReview'],pages,options,source_labels,callouts,
+                                  coverage['recipeReadouts'].get('replaced',[]))
         stats['fullSheetReview']=write_dimension_review(target/'整图尺寸核对.csv',pages,
                                                         coverage['dimensionReview'],callouts,table)
+    stats['generalPipeline']=summarize_pipeline_capabilities(
+        coverage,stats,automatic=bool(options.get('automatic')),
+        generic_only=bool(options.get('genericOnly')),
+        basic_fallback=bool(options.get('basicFallback')))
     write_index(target/"参数索引.csv",table)
+    if coverage.get("linkageGraph",{}).get("links"):
+        write_linkage_index(target/"联动关系.csv",coverage["linkageGraph"])
     shutil.copyfile(dwg, target / "parametric.dwg")
     return dict(parameters=parameters,parameterTable=table,coverageStats=stats,coverage=coverage,mutations=mutations,geometryAudit=audit,**checks),solid_error
 
@@ -497,15 +539,15 @@ def verified_parameters(raw,pages,target,digest,options,assets,search_text=()):
     except FullSheetReviewRequired:
         raise
     except (ValueError,RuntimeError) as error:
-        if options.get("recipe") or region_catalog(digest) or verified_recipe(digest):raise
+        if options.get("recipe") or (not options.get("genericOnly") and (region_catalog(digest) or verified_recipe(digest))):raise
         cause=str(error)
     # Retry on the original import, never on the partially constrained DWG.
     try:
         result,solid=parameterize(raw,pages,target,digest,{**options,"basicFallback":True},search_text)
         check_dwg(target/"parametric.dwg","verify-basic-parametric",1,assets,result,
                   search_text=result['coverage']['pdfSearchTextHandles'])
-    except FullSheetReviewRequired:
-        raise
+    except FullSheetReviewRequired as error:
+        raise FullSheetReviewRequired(error.review,cause) from error
     except Exception as error:
         raise ValueError(f"{cause} 基础轮廓复核也未通过：{error}") from error
     result["coverageStats"]["fallbackReason"]=cause
@@ -537,6 +579,8 @@ def main():
     total, assets = check_dwg(editable, "verify-editable", sum(p["objects"] for p in pages),
                               search_text=search_handles)
     report = dict(source=options["name"],sha256=digest,pages=pages,objects=total,units="图纸空间毫米")
+    if options.get("genericOnly"):
+        report['genericOnly']=True
     report['hiddenPdfSearchText'] = len(search_text)
     if options["mode"] != "editable":
         try:
@@ -555,6 +599,11 @@ def main():
             (target/"图面标注复核.csv").unlink(missing_ok=True)
             (target/"整图尺寸核对.csv").unlink(missing_ok=True)
             report["parameterError"] = str(error)
+            try:
+                review,_,_=inspect_recipe_sheet(ezdxf.readfile(job/"raw.dxf").modelspace(),pages,options)
+                report['fullSheetReview']=write_dimension_review(target/'整图尺寸核对.csv',pages,review,[],[])
+            except Exception as review_error:
+                report['dimensionReviewError']=str(review_error)
     if options["mode"] == "solid" and report.get("parametric"):
         try:
             report["solid"] = build_solid(target/"parametric.dwg",target/"solid.dwg",solid_error)
@@ -571,7 +620,7 @@ def main():
     report["imageAssets"] = len(assets)
     if (target/"参数索引.csv").is_file():
         files.append("参数索引.csv")
-    for name in ('图面标注复核.csv','整图尺寸核对.csv'):
+    for name in ('图面标注复核.csv','整图尺寸核对.csv','联动关系.csv'):
         if (target/name).is_file():
             files.append(name)
     (target/"转换记录.json").write_text(json.dumps(report,ensure_ascii=False,indent=2), encoding="utf-8")

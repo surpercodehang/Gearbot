@@ -1,11 +1,12 @@
 """Drive verified source sizes through the constraints of the measured part."""
+import ast
 from collections import defaultdict
 import math
 import re
 
 from ezdxf.math import Vec2
 
-from engine.param_builder import eval_expr
+from engine.param_builder import eval_expr, fmt_num
 
 
 IDENTIFIER = re.compile(r'[A-Za-z_]\w*')
@@ -32,11 +33,201 @@ def without_control(expr, control):
     return IDENTIFIER.sub(lambda match:'0' if match[0]==control else match[0],expr)
 
 
+def substitute_control(expr, control, value):
+    return IDENTIFIER.sub(lambda match:value if match[0]==control else match[0],expr)
+
+
+def _num_node(value):
+    value = float(value)
+    if abs(value) < 1e-12:
+        value = 0.0
+    if value < 0:
+        return ast.UnaryOp(ast.USub(), ast.Constant(float(fmt_num(-value))))
+    return ast.Constant(float(fmt_num(value)))
+
+
+def _linear_to_ast(const, terms):
+    parts = []
+    if abs(const) >= 1e-11:
+        parts.append((const, None))
+    for _, (coef, node) in terms.items():
+        if abs(coef) >= 1e-11:
+            parts.append((coef, node))
+    if not parts:
+        return ast.Constant(0.0)
+    def make_term(coef, node):
+        if node is None:
+            return _num_node(coef)
+        if abs(coef - 1.0) < 1e-11:
+            return node
+        if abs(coef + 1.0) < 1e-11:
+            return ast.UnaryOp(ast.USub(), node)
+        return ast.BinOp(_num_node(coef), ast.Mult(), node)
+    acc = make_term(*parts[0])
+    for coef, node in parts[1:]:
+        if coef < 0:
+            acc = ast.BinOp(acc, ast.Sub(), make_term(-coef, node))
+        else:
+            acc = ast.BinOp(acc, ast.Add(), make_term(coef, node))
+    return acc
+
+
+def _to_linear(node):
+    if isinstance(node, ast.Constant):
+        return float(node.value), {}
+    if isinstance(node, ast.Name):
+        return 0.0, {node.id: (1.0, node)}
+    if isinstance(node, ast.UnaryOp):
+        c, t = _to_linear(node.operand)
+        if isinstance(node.op, ast.USub):
+            return -c, {k: (-v, n) for k, (v, n) in t.items()}
+        return c, t
+    if isinstance(node, ast.BinOp):
+        ca, ta = _to_linear(node.left)
+        cb, tb = _to_linear(node.right)
+        if isinstance(node.op, ast.Add):
+            out = dict(ta)
+            for k, (v, n) in tb.items():
+                nv = out[k][0] + v if k in out else v
+                if abs(nv) < 1e-11:
+                    out.pop(k, None)
+                else:
+                    out[k] = (nv, n)
+            return ca + cb, out
+        if isinstance(node.op, ast.Sub):
+            out = dict(ta)
+            for k, (v, n) in tb.items():
+                nv = out[k][0] - v if k in out else -v
+                if abs(nv) < 1e-11:
+                    out.pop(k, None)
+                else:
+                    out[k] = (nv, n)
+            return ca - cb, out
+        if isinstance(node.op, ast.Mult):
+            if not ta:
+                return ca * cb, {k: (ca * v, n) for k, (v, n) in tb.items()}
+            if not tb:
+                return ca * cb, {k: (cb * v, n) for k, (v, n) in ta.items()}
+            if len(ta) == 1 and len(tb) == 1 and abs(ca) < 1e-11 and abs(cb) < 1e-11:
+                (_, (va, na)), (_, (vb, nb)) = next(iter(ta.items())), next(iter(tb.items()))
+                prod = ast.BinOp(na, ast.Mult(), nb)
+                key = ast.unparse(prod)
+                return 0.0, {key: (va * vb, prod)}
+            la, lb = _linear_to_ast(ca, ta), _linear_to_ast(cb, tb)
+            prod = ast.BinOp(la, ast.Mult(), lb)
+            return 0.0, {ast.unparse(prod): (1.0, prod)}
+        if isinstance(node.op, ast.Div):
+            if not tb and abs(cb) >= 1e-15:
+                return ca / cb, {k: (v / cb, n) for k, (v, n) in ta.items()}
+            la, lb = _linear_to_ast(ca, ta), _linear_to_ast(cb, tb)
+            quot = ast.BinOp(la, ast.Div(), lb)
+            return 0.0, {ast.unparse(quot): (1.0, quot)}
+    if isinstance(node, ast.Call):
+        ca, ta = _to_linear(node.args[0])
+        if not ta:
+            val = eval_expr(ast.unparse(ast.Call(node.func, [_num_node(ca)], [])), {})
+            return val, {}
+        call = ast.Call(node.func, [_linear_to_ast(ca, ta)], [])
+        return 0.0, {ast.unparse(call): (1.0, call)}
+    return 0.0, {ast.unparse(node): (1.0, node)}
+
+
+def simplify_ast(node):
+    c, t = _to_linear(node)
+    return _linear_to_ast(c, t)
+
+
+def simplify_expr(expr):
+    return ast.unparse(simplify_ast(ast.parse(str(expr), mode='eval').body))
+
+
+def _split_affine_ast(node, var):
+    """Decompose an AST affine in `var` into (const_ast, coeff_ast) such that node == const + coeff * var."""
+    if isinstance(node, ast.Constant):
+        return node, ast.Constant(0.0)
+    if isinstance(node, ast.Name):
+        if node.id == var:
+            return ast.Constant(0.0), ast.Constant(1.0)
+        return node, ast.Constant(0.0)
+    if isinstance(node, ast.UnaryOp):
+        c0, c1 = _split_affine_ast(node.operand, var)
+        if c0 is None:
+            return None, None
+        if isinstance(node.op, ast.USub):
+            return ast.UnaryOp(ast.USub(), c0), ast.UnaryOp(ast.USub(), c1)
+        return c0, c1
+    if isinstance(node, ast.BinOp):
+        a0, a1 = _split_affine_ast(node.left, var)
+        b0, b1 = _split_affine_ast(node.right, var)
+        if a0 is None or b0 is None:
+            return None, None
+        if isinstance(node.op, ast.Add):
+            return ast.BinOp(a0, ast.Add(), b0), ast.BinOp(a1, ast.Add(), b1)
+        if isinstance(node.op, ast.Sub):
+            return ast.BinOp(a0, ast.Sub(), b0), ast.BinOp(a1, ast.Sub(), b1)
+        if isinstance(node.op, ast.Mult):
+            a1_z = isinstance(a1, ast.Constant) and a1.value == 0
+            b1_z = isinstance(b1, ast.Constant) and b1.value == 0
+            if a1_z:
+                return ast.BinOp(a0, ast.Mult(), b0), ast.BinOp(a0, ast.Mult(), b1)
+            if b1_z:
+                return ast.BinOp(a0, ast.Mult(), b0), ast.BinOp(a1, ast.Mult(), b0)
+        if isinstance(node.op, ast.Div):
+            b1_z = isinstance(b1, ast.Constant) and b1.value == 0
+            if b1_z:
+                return ast.BinOp(a0, ast.Div(), b0), ast.BinOp(a1, ast.Div(), b0)
+    if isinstance(node, ast.Call):
+        if any(isinstance(p, ast.Name) and p.id == var for p in ast.walk(node)):
+            return None, None
+        return node, ast.Constant(0.0)
+    return None, None
+
+
+def solve_affine_control(expr, builder, control, target_name, weight):
+    """Solve an affine expression for `control`, preserving symbolic slopes when needed."""
+    tree = ast.parse(str(expr), mode='eval').body
+    c0_ast, c1_ast = _split_affine_ast(tree, control)
+    if c0_ast is not None and c1_ast is not None:
+        c0_s = simplify_ast(c0_ast)
+        c1_s = simplify_ast(c1_ast)
+        f0 = ast.unparse(c0_s)
+        if isinstance(c1_s, ast.Constant) or (isinstance(c1_s, ast.UnaryOp) and isinstance(c1_s.operand, ast.Constant)):
+            return simplify_expr(f'(({target_name})-({f0}))/({ast.unparse(c1_s)})')
+        return simplify_expr(f'(({target_name})-({f0}))/({ast.unparse(c1_s)})')
+    f0 = simplify_expr(without_control(expr, control))
+    f1 = simplify_expr(substitute_control(expr, control, '1'))
+    others = [name for name in dict.fromkeys(IDENTIFIER.findall(expr))
+              if name != control and name in builder.env]
+    dynamic_slope = False
+    for other in others:
+        probe = {**builder.env, other: builder.env[other] + .25}
+        try:
+            shifted = eval_expr(f1, probe) - eval_expr(f0, probe)
+        except (ValueError, ZeroDivisionError):
+            dynamic_slope = True
+            break
+        if abs(shifted - weight) > 1e-6:
+            dynamic_slope = True
+            break
+    if dynamic_slope:
+        slope = simplify_expr(f'({f1})-({f0})')
+        return simplify_expr(f'(({target_name})-({f0}))/({slope})')
+    return simplify_expr(f'(({target_name})-({f0}))/{weight:.12g}')
+
+
 def expand_driven_controls(expr, builder, controls):
-    rows={row['name']:row['expr'] for row in builder.vars_list if row['name'] in controls}
-    def expand(text):
-        return IDENTIFIER.sub(lambda match:f"({expand(rows[match[0]])})" if match[0] in rows else match[0],text)
-    return expand(expr)
+    rows={row['name']:row['expr'] for row in builder.vars_list if row['name'] in controls and row.get('expr')}
+    cache={}
+    def expand(text, trail=frozenset()):
+        def repl(match):
+            name=match[0]
+            if name in rows and name not in trail:
+                if name not in cache:
+                    cache[name]=simplify_expr(expand(rows[name], trail|{name}))
+                return f"({cache[name]})"
+            return name
+        return IDENTIFIER.sub(repl,text)
+    return simplify_expr(expand(expr))
 
 
 def ordered_variables(variables):
@@ -79,6 +270,13 @@ def new_control(builder, name, label, mutations, step=.08):
         record=builder.tol_vars[name]
         mutations[record['nom_var']]=round(label.value+step,8)
         return {'deviations':[record['nom_var'],record['es_var'],record['ei_var']]}
+    if label.limits:
+        upper,lower=label.limits
+        builder.add_tol_var(name,'limits',min_val=lower,max_val=upper)
+        record=builder.tol_vars[name]
+        mutations[record['max_var']]=round(upper+step,8)
+        mutations[record['min_var']]=round(lower+step,8)
+        return {'limits':[record['max_var'],record['min_var']]}
     builder.add_var(name,label.value)
     mutations[name]=round(label.value+step,8)
     return {}
@@ -183,6 +381,8 @@ def retire_replaced_angle_trials(builder,coverage,mutations,design_names):
 
     retired=[]
     for feature in coverage['discovered']:
+        if 'axis' not in feature or not feature.get('angles'):
+            continue
         along=Vec2(feature['axis'])
         across=along.orthogonal()
         for name,refs in list(feature.get('angles',{}).items()):

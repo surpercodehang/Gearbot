@@ -240,22 +240,38 @@ def outlines(space,pages,options,components=None,ink=None):
 
 
 def circle_fit(t):
-    """Accept a full curved turn only if its samples agree on a circle."""
+    """Accept a full curved turn only if its samples agree on a circle (Kasa LS fit)."""
     pts=t.points
     if not t.curved or not t.closed or t.flats or len(pts)<8:return None
-    a=pts[0];b=max(pts,key=a.distance)
-    u=b-a
-    c=max(pts,key=lambda v:abs(u.det(v-a)))
-    v=c-a
-    det=2*u.det(v)
-    if abs(det)<1e-6:return None
-    uu,vv=u.dot(u),v.dot(v)
-    center=a+Vec2(v.y*uu-u.y*vv,u.x*vv-v.x*uu)/det
-    radius=sum(center.distance(p) for p in pts)/len(pts)
-    if radius<.15 or max(abs(center.distance(p)-radius) for p in pts)>.004:return None
+    n=len(pts)
+    sx=sum(p.x for p in pts);sy=sum(p.y for p in pts)
+    sxx=sum(p.x*p.x for p in pts);syy=sum(p.y*p.y for p in pts)
+    sxy=sum(p.x*p.y for p in pts)
+    sz=sum(p.x*p.x+p.y*p.y for p in pts)
+    szx=sum((p.x*p.x+p.y*p.y)*p.x for p in pts)
+    szy=sum((p.x*p.x+p.y*p.y)*p.y for p in pts)
+    mat=[[sxx,sxy,sx,szx],[sxy,syy,sy,szy],[sx,sy,n,sz]]
+    for col in range(3):
+        piv=max(range(col,3),key=lambda r:abs(mat[r][col]))
+        if abs(mat[piv][col])<1e-12:return None
+        mat[col],mat[piv]=mat[piv],mat[col]
+        for r in range(col+1,3):
+            factor=mat[r][col]/mat[col][col]
+            for c in range(col,4):
+                mat[r][c]-=factor*mat[col][c]
+    sol=[0.0,0.0,0.0]
+    for r in range(2,-1,-1):
+        sol[r]=(mat[r][3]-sum(mat[r][c]*sol[c] for c in range(r+1,3)))/mat[r][r]
+    cx,cy=sol[0]/2.0,sol[1]/2.0
+    rad2=sol[2]+cx*cx+cy*cy
+    if rad2<=1e-9:return None
+    center=Vec2(cx,cy)
+    radius=sum(center.distance(p) for p in pts)/n
+    tol=max(.008,min(.032,.004*radius))
+    if radius<.15 or max(abs(center.distance(p)-radius) for p in pts)>tol:return None
     angles=[math.atan2((p-center).y,(p-center).x) for p in pts]
     turns=[math.remainder(b-a,math.tau) for a,b in zip(angles,angles[1:]+angles[:1])]
-    if abs(sum(abs(turn) for turn in turns)-math.tau)>.01 or abs(abs(sum(turns))-math.tau)>.01:return None
+    if abs(sum(abs(turn) for turn in turns)-math.tau)>.015 or abs(abs(sum(turns))-math.tau)>.015:return None
     return center,radius
 
 

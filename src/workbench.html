@@ -267,6 +267,23 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
   #work-preview .paper-preview{display:block;height:100%;width:100%;padding:8px;background:white;border:0;cursor:zoom-in}#work-preview .paper-preview img{height:100%;object-fit:contain}
   @media(max-width:760px){#work-canvas:has(#work-paper:not([hidden])){gap:4px;padding:4px}#work-canvas:has(#work-paper:not([hidden])) .work-card{padding:5px 8px}.work-card h2{font-size:14px;margin:4px 0}.work-paper-bar{padding:3px 6px}}
 #model-frame{position:relative}.preview-transition{position:absolute;inset:0;background:#f7f8f9;display:grid;grid-template-rows:auto minmax(0,1fr);padding:12px;gap:10px}.preview-transition>div{display:flex;align-items:center;gap:8px;color:#505b65;font-size:12px}.preview-transition button{margin-left:auto}.preview-transition img{height:100%;width:100%;min-height:0;object-fit:contain;background:white;border:1px solid var(--line);border-radius:6px}.preview-transition p{margin:0}
+#linkage-dialog{width:min(860px,92vw);max-height:86vh;padding:0;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink)}
+#linkage-dialog[open]{display:grid;grid-template-rows:auto auto minmax(0,1fr)}
+#linkage-dialog header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+#linkage-dialog header strong{font-size:14px}#linkage-dialog header span{color:var(--muted);font-size:12px}#linkage-dialog header button{margin-left:auto}
+#linkage-summary{display:flex;flex-wrap:wrap;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line);background:#fafafa}
+.lk-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border:1px solid var(--line);border-radius:999px;background:#fff;font-size:12px;color:#394352;cursor:pointer}
+.lk-pill[aria-pressed="true"]{border-color:var(--orange);color:#a63d0c;background:#fff6f0}
+#linkage-body{overflow:auto;padding:12px 16px;display:grid;gap:10px;align-content:start}
+.lk-views{display:flex;flex-wrap:wrap;gap:6px}
+.lk-view-chip{font-size:11px;padding:3px 8px;border-radius:5px;background:#f3f4f6;color:#414a56;border:1px solid #e6e7eb}
+.lk-table{width:100%;border-collapse:collapse;font-size:12px}
+.lk-table th,.lk-table td{padding:7px 8px;border-bottom:1px solid #eceef1;text-align:left;vertical-align:top}
+.lk-table th{color:var(--muted);font-weight:600;background:#fafafa;position:sticky;top:0}
+.lk-table tr:hover td{background:#fdfaf7}
+.lk-formula{font:11px/1.4 Consolas,monospace;color:#55606e;word-break:break-all;max-width:260px}
+.lk-jump{border:0;background:none;color:var(--orange);cursor:pointer;padding:0;font-size:12px;white-space:nowrap}
+.lk-jump:hover{text-decoration:underline}
 #chat-heading #context-time{margin-left:auto;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums;font-weight:400;white-space:nowrap}
 </style>
 </head>
@@ -353,6 +370,7 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
 <dialog id="delete-dialog" aria-labelledby="delete-title"><h2 id="delete-title"></h2><p id="delete-question"></p><p id="delete-error" class="dialog-error" role="status"></p><menu><button id="delete-cancel" class="secondary" autofocus>取消</button><button id="delete-confirm" class="danger">删除</button></menu></dialog>
 <dialog id="drawing-dialog" aria-labelledby="dr-title"><header><strong id="dr-title">图纸参照</strong><select id="dr-file" aria-label="选择项目图纸"></select><button id="dr-close">返回工作台</button></header>
 <div id="dr-stage"></div><footer><button id="dr-prev" aria-label="上一页">上一页</button><span id="dr-page"></span><button id="dr-next" aria-label="下一页">下一页</button><button id="dr-minus" aria-label="缩小图纸">−</button><span id="dr-zoom"></span><button id="dr-plus" aria-label="放大图纸">＋</button><button id="dr-fit">整页</button><span id="dr-status" role="status"></span><button id="dr-use" hidden>引用此页和选区</button></footer></dialog>
+<dialog id="linkage-dialog" aria-labelledby="lk-title"><header><strong id="lk-title">跨视图与尺寸链联动关系</strong><span id="lk-meta"></span><button id="lk-close" type="button" class="secondary">关闭</button></header><div id="linkage-summary"></div><div id="linkage-body"></div></dialog>
 <script nonce="__NONCE__" src="drawing-review.js"></script><script nonce="__NONCE__">
   const get = id => document.getElementById(id);
   get('current-project-type').replaceChildren(...Array.from(get('new-project-type').options,option=>option.cloneNode(true)));
@@ -370,7 +388,7 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
   const statusText = {
     missing: '未找到 Codex。请安装 Codex 后重开 GearBot。', login: '请在本机 Codex 登录 ChatGPT 账号，然后点重连。', config: '当前 Codex 账号未提供所选模型，请检查 GearBot settings.json 中的 model。',
     offline: '无法连接本机 Codex app server，请确认 Codex 能正常启动后点重连。', invalid: '请检查输入后重试。',
-    busy: '有一轮对话正在进行。', stopped: '已停止。', empty: '本轮未收到回复。', partial:'二维图已交付，参数化未通过，请查看转换记录。',
+    busy: '有一轮对话正在进行。', stopped: '已停止。', empty: '本轮未收到回复。', partial:'部分标注待核对，已交付结果与详情请查看上方回复及转换记录。',
     failed: '本轮未能完成，请重试。', timeout: '本轮响应超时，请重新连接。',
     unsaved: '回复已显示，保存失败。', attachmentMissing: '有附件已从项目目录移除，请更新附件后重试。',
     steerUnavailable: '暂时无法补充到当前任务。内容已留在输入框，可稍后发送。',
@@ -560,6 +578,89 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
   });
   drawingReview.init();
   get('model-drawing').onclick=()=>drawingReview.open();
+  get('lk-close').onclick=()=>get('linkage-dialog').close();
+  const linkageLabels={
+    side_angle_to_main_projection:'侧视图角度→主视图',
+    main_to_side_diameter:'主视图直径→侧视图',
+    side_to_main_diameter:'侧视图直径→主视图',
+    detail_to_main:'局部图→主视图',
+    axial_chain:'轴向尺寸链顺推',
+    axial_feature_attachment:'轴向特征附着',
+    radial_feature_attachment:'径向特征跟随',
+    contained_feature_attachment:'内部孔槽跟随',
+  };
+  const viewRoleLabels={main:'主视图',side:'侧视图',detail:'局部放大图',section:'剖面/视图'};
+  async function openLinkageDialog(project, filePath){
+    const dlg=get('linkage-dialog'),summaryEl=get('linkage-summary'),bodyEl=get('linkage-body'),metaEl=get('lk-meta');
+    metaEl.textContent='正在读取联动关系…';summaryEl.replaceChildren();bodyEl.replaceChildren();
+    if(!dlg.open)dlg.showModal();
+    try{
+      const r=await fetch('projects/'+project.id+'/cad-linkage',{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:filePath});
+      const data=await r.json();
+      if(!r.ok)throw Error(data.message||'读取失败');
+      const lg=data.linkage;
+      if(!lg||!lg.links?.length){
+        metaEl.textContent=data.source||'';
+        bodyEl.textContent='该次转换未登记跨视图或尺寸链联动记录。';
+        return;
+      }
+      const s=lg.summary||{};
+      metaEl.textContent=(data.source?data.source+' · ':'')+(s.views||0)+' 个视图 · '+(s.totalLinks||lg.links.length)+' 条联动';
+      let activeKind='all';
+      const kinds=[['all','全部 '+lg.links.length]];
+      for(const [k,label] of Object.entries(linkageLabels)){
+        const cnt=lg.links.filter(x=>x.kind===k).length;
+        if(cnt)kinds.push([k,label+' '+cnt]);
+      }
+      function render(){
+        summaryEl.replaceChildren();
+        for(const [k,txt] of kinds){
+          const b=document.createElement('button');b.type='button';b.className='lk-pill';b.textContent=txt;
+          b.setAttribute('aria-pressed',String(activeKind===k));
+          b.onclick=()=>{activeKind=k;render()};
+          summaryEl.append(b);
+        }
+        bodyEl.replaceChildren();
+        if(lg.views?.length){
+          const vbar=document.createElement('div');vbar.className='lk-views';
+          for(const v of lg.views){
+            const chip=document.createElement('span');chip.className='lk-view-chip';
+            chip.textContent='P'+v.page+' · '+(viewRoleLabels[v.role]||v.role)+' '+v.view+(v.scale&&v.scale!==1?' ('+v.scale+':1)':'');
+            vbar.append(chip);
+          }
+          bodyEl.append(vbar);
+        }
+        const rows=activeKind==='all'?lg.links:lg.links.filter(x=>x.kind===activeKind);
+        const table=document.createElement('table');table.className='lk-table';
+        const thead=document.createElement('thead');
+        const hr=document.createElement('tr');
+        for(const h of ['联动类型','源视图 → 目标视图','驱动参数','受驱对象','说明','图纸']){
+          const th=document.createElement('th');th.textContent=h;hr.append(th);
+        }
+        thead.append(hr);table.append(thead);
+        const tbody=document.createElement('tbody');
+        for(const row of rows){
+          const tr=document.createElement('tr');
+          const c1=document.createElement('td');c1.textContent=linkageLabels[row.kind]||row.kind;
+          const c2=document.createElement('td');c2.textContent='P'+row.page+' '+(row.sourceView||'')+(row.targetView&&row.targetView!==row.sourceView?' → '+row.targetView:'');
+          const c3=document.createElement('td');c3.textContent=(row.sourceParam||row.sourceVar||'')+(row.sourceText?' ('+row.sourceText+')':'');
+          const c4=document.createElement('td');c4.textContent=row.targetVar||row.targetHandle||'';
+          const c5=document.createElement('td');
+          const desc=document.createElement('div');desc.textContent=row.reason||'';c5.append(desc);
+          if(row.formula){const fm=document.createElement('div');fm.className='lk-formula';fm.textContent=row.formula;c5.append(fm);}
+          const c6=document.createElement('td');
+          if(data.source&&state.files.includes(data.source)&&row.page){
+            const j=document.createElement('button');j.type='button';j.className='lk-jump';j.textContent='定位第 '+row.page+' 页';
+            j.onclick=()=>{dlg.close();drawingReview.open(data.source,{name:data.source,page:row.page,crop:[0,0,1,1]})};
+            c6.append(j);
+          }
+          tr.append(c1,c2,c3,c4,c5,c6);tbody.append(tr);
+        }
+        table.append(tbody);bodyEl.append(table);
+      }
+      render();
+    }catch(e){metaEl.textContent='';bodyEl.textContent=e.message;}
+  }
   function drawingButton(name){
     const b=document.createElement('button');b.type='button';b.className='look-drawing';b.textContent='查看图纸';b.setAttribute('aria-label','查看图纸 '+name);b.onclick=()=>drawingReview.open(name);return b;
   }
@@ -975,6 +1076,14 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
       download.setAttribute('aria-label', '下载 ' + file.name);
       download.addEventListener('click', () => showFile(file, true));
       item.append(open, download);
+      const isLinkageCsv=/(?:^|\/)联动关系\.csv$/i.test(file.path);
+      const isParamDwg=/-参数化\.dwg$/i.test(file.name) && !files.some(f=>/(?:^|\/)联动关系\.csv$/i.test(f.path) && f.path.slice(0,f.path.lastIndexOf('/'))===file.path.slice(0,file.path.lastIndexOf('/')));
+      if(isLinkageCsv || isParamDwg){
+        const lkBtn=document.createElement('button');
+        lkBtn.type='button';lkBtn.className='inspect-model';lkBtn.textContent='查看联动';
+        lkBtn.onclick=()=>openLinkageDialog(project,file.path);
+        item.insertBefore(lkBtn,download);
+      }
       if(file.modelSha256) {
         const key=file.path+'@'+file.modelSha256;
         article.dataset.model='';
@@ -1152,8 +1261,9 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
     if(/\.pdf$/i.test(name)){const holder=document.createElement('div');holder.textContent='正在读取首页…';detail.append(holder);thumbnail=new AbortController();showPaper(name,holder,thumbnail);ops.append(drawingButton(name))}
     else {ops.append(button('打开文件',async()=>{const msg=await useFile(owner,{path:'资料/'+name,name},false);if(state.project===owner)get('files-error').textContent=msg}))}
     if(/\.pdf$/i.test(name)) {
-      for(const [label,mode] of [['转二维 DWG','editable'],['生成二维参数化 DWG','both'],['生成三维实体 DWG','solid']]) {
-        const convert=button(label,()=>submit({mode,name}),'secondary file-cad');
+      for(const [label,mode,genericOnly] of [['转二维 DWG','editable'],['生成二维参数化 DWG','both'],
+        ['按新图通用流程参数化','both',true],['生成三维实体 DWG','solid']]) {
+        const convert=button(label,()=>submit({mode,name,genericOnly}),'secondary file-cad');
         convert.disabled=state.busy||state.pending||!state.chat;
         ops.append(convert);
       }
@@ -1232,7 +1342,7 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
     prompt.value=combined;saveDraft();controls();get('scope-dialog').close();prompt.focus();
   };
   const intake=get('intake');
-
+  
   intake.onclick=()=>chooseFiles('chat');
   const dropZone=intake.closest('.landing-drop');
   dropZone.ondragover=event=>{if(!intake.hidden && event.dataTransfer.types.includes('Files')){event.preventDefault();intake.classList.add('over')}};
@@ -1357,7 +1467,8 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
 
   async function submit(cad) {
     const cadRequests={editable:'转换为二维 DWG',both:'生成可修改尺寸的二维参数化 DWG',solid:'根据所附矢量 PDF 生成二维参数化 DWG，再另存一份 AutoCAD 三维实体 DWG。'};
-    const text = cad ? cadRequests[cad.mode] : prompt.value.trim();
+    const text = cad?.genericOnly ? '按新图通用流程生成整图二维参数化 DWG，跳过已有配方和预设区域。'
+      : cad ? cadRequests[cad.mode] : prompt.value.trim();
     const attachments = cad ? [cad.name] : draftFiles;
     if ((!text && !attachments.length) || !state.chat || (!cad&&!state.ready) || state.busy || state.pending || state.steering) return;
     const previous=state.latestTurn;
@@ -1385,7 +1496,7 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
     let final;
     let unsaved;
     try {
-      const response = await api(chatRoute('turn'), JSON.stringify({ text, attachments, cadMode:cad?.mode }), { 'Content-Type': 'application/json' });
+      const response = await api(chatRoute('turn'), JSON.stringify({ text, attachments, cadMode:cad?.mode, genericOnly:cad?.genericOnly }), { 'Content-Type': 'application/json' });
       if (!response.ok) {
         user.parentElement.remove();state.latestTurn=previous;
         if (!cad){if (!prompt.value) prompt.value = text;setDraftAttachments(attachments);}
@@ -1400,6 +1511,7 @@ main.previewing.model-focus:not(.files-view) :is(#chat-heading,#timeline,#compos
           buffer = lines.pop();
           for (const line of lines) {
             const event = JSON.parse(line);
+            if(event.heartbeat)continue;
             if(event.turnStarted){startedAt=event.turnStarted;setTurnTime(user,startedAt);continue}
             if (event.state) {
               endedAt=event.endedAt;
