@@ -559,7 +559,41 @@ def _view_callouts(pv, callouts):
     return out
 
 
-def _promote_projected_lines(builder, pv, p_ax, target_coord, expr_sheet, nom_sheet, reserved_handles):
+def _index_axis_lines(builder, reserved_handles):
+    """Single-pass spatial index of raw axis-aligned PDF LINE / 2-pt LWPOLYLINE segments (length >= 4mm)."""
+    # Map (p_ax, bucket) -> list of (ent, coord, lo_o, hi_o, pa, pb, layer)
+    # where bucket = floor(coord / 0.5) for fast O(1) coordinate-band lookups.
+    index = defaultdict(list)
+    for ent in builder.msp:
+        kind = ent.dxftype()
+        if kind not in ("LINE", "LWPOLYLINE"):
+            continue
+        layer = ent.dxf.layer
+        if not layer.startswith("PDF") or layer.startswith(("PARAM_", "Defpoints", "PDF_红色批注")):
+            continue
+        if ent.dxf.handle in reserved_handles:
+            continue
+        if kind == "LINE":
+            pa, pb = Vec2(ent.dxf.start), Vec2(ent.dxf.end)
+        else:
+            if ent.closed or ent.has_arc or len(ent) != 2:
+                continue
+            raw_pts = list(ent.get_points("xy"))
+            pa, pb = Vec2(raw_pts[0]), Vec2(raw_pts[1])
+        dx = abs(pb.x - pa.x)
+        dy = abs(pb.y - pa.y)
+        if dy <= 0.03 and dx >= 4.0:
+            coord = (pa.y + pb.y) * 0.5
+            lo_o, hi_o = (pa.x, pb.x) if pa.x <= pb.x else (pb.x, pa.x)
+            index[(1, math.floor(coord * 2.0))].append((ent, coord, lo_o, hi_o, pa, pb, layer))
+        elif dx <= 0.03 and dy >= 4.0:
+            coord = (pa.x + pb.x) * 0.5
+            lo_o, hi_o = (pa.y, pb.y) if pa.y <= pb.y else (pb.y, pa.y)
+            index[(0, math.floor(coord * 2.0))].append((ent, coord, lo_o, hi_o, pa, pb, layer))
+    return index
+
+
+def _promote_projected_lines(builder, pv, p_ax, target_coord, expr_sheet, nom_sheet, reserved_handles, line_index=None):
     """Promote unparameterized raw horizontal/vertical projection LINEs inside `pv`
     sitting at `target_coord` along `p_ax`, binding them live to `expr_sheet` and to
     `pv`'s orthogonal stations along `1 - p_ax`.
@@ -585,27 +619,39 @@ def _promote_projected_lines(builder, pv, p_ax, target_coord, expr_sheet, nom_sh
 
     promoted = []
     to_delete = []
-    for ent in list(builder.msp.query("LINE LWPOLYLINE")):
-        if ent.dxf.handle in reserved_handles or not ent.dxf.layer.startswith(layers):
-            continue
-        if ent.dxf.layer.startswith(("PARAM_", "Defpoints", "PDF_红色批注")):
-            continue
-        if ent.dxftype() == "LINE":
-            pa, pb = Vec2(ent.dxf.start), Vec2(ent.dxf.end)
-        else:
-            if ent.closed or ent.has_arc or len(ent) != 2:
+    if line_index is not None:
+        b_lo = math.floor((target_coord - 0.15) * 2.0)
+        b_hi = math.floor((target_coord + 0.15) * 2.0)
+        candidates = [
+            item for bk in range(b_lo, b_hi + 1)
+            for item in line_index.get((p_ax, bk), ())
+        ]
+    else:
+        candidates = []
+        for ent in list(builder.msp.query("LINE LWPOLYLINE")):
+            layer = ent.dxf.layer
+            if ent.dxf.handle in reserved_handles or not layer.startswith(layers):
                 continue
-            raw_pts = list(ent.get_points("xy"))
-            pa, pb = Vec2(raw_pts[0]), Vec2(raw_pts[1])
-        if abs(pa[p_ax] - pb[p_ax]) > 0.03:
+            if layer.startswith(("PARAM_", "Defpoints", "PDF_红色批注")):
+                continue
+            if ent.dxftype() == "LINE":
+                pa, pb = Vec2(ent.dxf.start), Vec2(ent.dxf.end)
+            else:
+                if ent.closed or ent.has_arc or len(ent) != 2:
+                    continue
+                raw_pts = list(ent.get_points("xy"))
+                pa, pb = Vec2(raw_pts[0]), Vec2(raw_pts[1])
+            if abs(pa[p_ax] - pb[p_ax]) > 0.03 or abs(pb[other_ax] - pa[other_ax]) < 4.0:
+                continue
+            coord = (pa[p_ax] + pb[p_ax]) * 0.5
+            lo_o, hi_o = (pa[other_ax], pb[other_ax]) if pa[other_ax] <= pb[other_ax] else (pb[other_ax], pa[other_ax])
+            candidates.append((ent, coord, lo_o, hi_o, pa, pb, layer))
+
+    for ent, coord, lo_o, hi_o, pa, pb, layer in candidates:
+        if not ent.is_alive or not layer.startswith(layers):
             continue
-        length = abs(pb[other_ax] - pa[other_ax])
-        if length < 4.0:
-            continue
-        coord = (pa[p_ax] + pb[p_ax]) / 2.0
         if abs(coord - target_coord) > 0.14:
             continue
-        lo_o, hi_o = min(pa[other_ax], pb[other_ax]), max(pa[other_ax], pb[other_ax])
         if p_ax == 1:
             if not (l - 0.5 <= lo_o and hi_o <= r + 0.5 and b - 0.5 <= coord <= t + 0.5):
                 continue
@@ -618,10 +664,10 @@ def _promote_projected_lines(builder, pv, p_ax, target_coord, expr_sheet, nom_sh
         p1_spec = (o0_expr, proj_expr) if p_ax == 1 else (proj_expr, o0_expr)
         p2_spec = (o1_expr, proj_expr) if p_ax == 1 else (proj_expr, o1_expr)
         lw = ent.dxf.get("lineweight", -1)
-        layer = "PARAM_OUTLINE" if lw >= 25 or lw == -1 else "PARAM_THIN"
+        out_layer = "PARAM_OUTLINE" if lw >= 25 or lw == -1 else "PARAM_THIN"
         handle = builder.add_param_line(
             p1_spec, p2_spec, 0, 0, 1, (l - 20.0, b - 20.0),
-            layer=layer, lineweight=lw,
+            layer=out_layer, lineweight=lw,
         )
         new_ent = builder.doc.entitydb[handle]
         for attr in ("color", "true_color", "linetype"):
@@ -639,7 +685,7 @@ def _promote_projected_lines(builder, pv, p_ax, target_coord, expr_sheet, nom_sh
 def _reorient_side_angle_to_projection_axis(
     builder, src_pv, dst_pv, p_ax, angle_var, edit_var,
     rows_by_name, design_controls, src_callouts, src_angles,
-    vertices_by_ref, reserved_handles, mutations,
+    vertices_by_ref, reserved_handles, mutations, line_index=None,
 ):
     """If a Side View section's longest axis `u` happened to align with the shared
     projection axis `p_ax`, its inferred slope formula V_vb = V_va + (U_ub - U_ua)*tan(Ang)
@@ -667,24 +713,35 @@ def _reorient_side_angle_to_projection_axis(
     pno = dst_pv["page"]
     layers = ("PDF_", f"PDF{pno}_")
     other_ax = 1 - p_ax
-    for ent in builder.msp.query("LINE LWPOLYLINE"):
-        if ent.dxf.handle in reserved_handles or not ent.dxf.layer.startswith(layers):
-            continue
-        if ent.dxftype() == "LINE":
-            pa, pb = Vec2(ent.dxf.start), Vec2(ent.dxf.end)
-        elif not ent.closed and not ent.has_arc and len(ent) == 2:
-            raw_pts = list(ent.get_points("xy"))
-            pa, pb = Vec2(raw_pts[0]), Vec2(raw_pts[1])
-        else:
-            continue
-        if abs(pa[p_ax] - pb[p_ax]) > 0.03 or abs(pb[other_ax] - pa[other_ax]) < 4.0:
-            continue
-        c = (pa[p_ax] + pb[p_ax]) / 2.0
-        lo_o, hi_o = min(pa[other_ax], pb[other_ax]), max(pa[other_ax], pb[other_ax])
-        if (p_ax == 1 and dl - 0.5 <= lo_o and hi_o <= dr + 0.5 and db - 0.5 <= c <= dt + 0.5) or (
-            p_ax == 0 and db - 0.5 <= lo_o and hi_o <= dt + 0.5 and dl - 0.5 <= c <= dr + 0.5
-        ):
-            dst_coords.append(c)
+    if line_index is not None:
+        c_lo, c_hi = (db - 0.5, dt + 0.5) if p_ax == 1 else (dl - 0.5, dr + 0.5)
+        for bk in range(math.floor(c_lo * 2.0), math.floor(c_hi * 2.0) + 1):
+            for ent, c, lo_o, hi_o, _, _, layer in line_index.get((p_ax, bk), ()):
+                if not ent.is_alive or not layer.startswith(layers):
+                    continue
+                if (p_ax == 1 and dl - 0.5 <= lo_o and hi_o <= dr + 0.5 and db - 0.5 <= c <= dt + 0.5) or (
+                    p_ax == 0 and db - 0.5 <= lo_o and hi_o <= dt + 0.5 and dl - 0.5 <= c <= dr + 0.5
+                ):
+                    dst_coords.append(c)
+    else:
+        for ent in builder.msp.query("LINE LWPOLYLINE"):
+            if ent.dxf.handle in reserved_handles or not ent.dxf.layer.startswith(layers):
+                continue
+            if ent.dxftype() == "LINE":
+                pa, pb = Vec2(ent.dxf.start), Vec2(ent.dxf.end)
+            elif not ent.closed and not ent.has_arc and len(ent) == 2:
+                raw_pts = list(ent.get_points("xy"))
+                pa, pb = Vec2(raw_pts[0]), Vec2(raw_pts[1])
+            else:
+                continue
+            if abs(pa[p_ax] - pb[p_ax]) > 0.03 or abs(pb[other_ax] - pa[other_ax]) < 4.0:
+                continue
+            c = (pa[p_ax] + pb[p_ax]) / 2.0
+            lo_o, hi_o = min(pa[other_ax], pb[other_ax]), max(pa[other_ax], pb[other_ax])
+            if (p_ax == 1 and dl - 0.5 <= lo_o and hi_o <= dr + 0.5 and db - 0.5 <= c <= dt + 0.5) or (
+                p_ax == 0 and db - 0.5 <= lo_o and hi_o <= dt + 0.5 and dl - 0.5 <= c <= dr + 0.5
+            ):
+                dst_coords.append(c)
     if not dst_coords:
         return False
 
@@ -774,6 +831,7 @@ def couple_cross_view_graph(builder, pages, callouts, coverage, mutations, polar
 
     side_clusters = _side_view_clusters(coverage)
     planar_views = _planar_views(builder, coverage)
+    raw_axis_lines = _index_axis_lines(builder, reserved_handles)
     links = []
     coupled_circles = []
     view_counter = defaultdict(int)
@@ -937,8 +995,8 @@ def couple_cross_view_graph(builder, pages, callouts, coverage, mutations, polar
                 # Fallback: promote raw parallel inner bore LINE pair inside `pv`
                 expr_lo_sheet = simplify_expr(f"({target_lo:.10g})-({0.5 * c_scale:.12g})*({circle_param}-({c_nom:.10g}))")
                 expr_hi_sheet = simplify_expr(f"({target_hi:.10g})+({0.5 * c_scale:.12g})*({circle_param}-({c_nom:.10g}))")
-                h_lo = _promote_projected_lines(builder, pv, p_ax, target_lo, expr_lo_sheet, target_lo, reserved_handles)
-                h_hi = _promote_projected_lines(builder, pv, p_ax, target_hi, expr_hi_sheet, target_hi, reserved_handles)
+                h_lo = _promote_projected_lines(builder, pv, p_ax, target_lo, expr_lo_sheet, target_lo, reserved_handles, line_index=raw_axis_lines)
+                h_hi = _promote_projected_lines(builder, pv, p_ax, target_hi, expr_hi_sheet, target_hi, reserved_handles, line_index=raw_axis_lines)
                 if h_lo or h_hi:
                     links.append(dict(
                         kind="side_to_main_diameter",
@@ -1108,8 +1166,8 @@ def couple_cross_view_graph(builder, pages, callouts, coverage, mutations, polar
                             ))
                 if not matched_bound:
                     # 3. Fallback: promote raw parallel hole-wall LINEs inside Main View
-                    h_lo = _promote_projected_lines(builder, pv, p_ax, lo_nom, lo_expr, lo_nom, reserved_handles)
-                    h_hi = _promote_projected_lines(builder, pv, p_ax, hi_nom, hi_expr, hi_nom, reserved_handles)
+                    h_lo = _promote_projected_lines(builder, pv, p_ax, lo_nom, lo_expr, lo_nom, reserved_handles, line_index=raw_axis_lines)
+                    h_hi = _promote_projected_lines(builder, pv, p_ax, hi_nom, hi_expr, hi_nom, reserved_handles, line_index=raw_axis_lines)
                     if h_lo or h_hi:
                         links.append(dict(
                             kind="side_angle_to_main_projection",
@@ -1183,7 +1241,11 @@ def couple_cross_view_graph(builder, pages, callouts, coverage, mutations, polar
             levels = []
             for ac in src_angles:
                 ap = ac["directControl"]
-                edit_var = ac["deviations"][0] if ac.get("deviations") else ap
+                edit_var = (
+                    ac["deviations"][0] if ac.get("deviations")
+                    else ac["limits"][0] if ac.get("limits")
+                    else ap
+                )
                 if edit_var not in rows_by_name or rows_by_name[edit_var].get("expr"):
                     continue
 
@@ -1221,7 +1283,7 @@ def couple_cross_view_graph(builder, pages, callouts, coverage, mutations, polar
                 if not hit_levels and _reorient_side_angle_to_projection_axis(
                     builder, src_pv, dst_pv, p_ax, ap, edit_var,
                     rows_by_name, design_controls, src_callouts, src_angle_models,
-                    vertices_by_ref, reserved_handles, mutations,
+                    vertices_by_ref, reserved_handles, mutations, line_index=raw_axis_lines,
                 ):
                     hit_levels = collect_levels()
                 levels.extend(hit_levels)
@@ -1263,7 +1325,7 @@ def couple_cross_view_graph(builder, pages, callouts, coverage, mutations, polar
                     rows_by_name[dst_var].clear()
                     rows_by_name[dst_var].update(old_row)
                 # Fallback: promote raw horizontal/vertical projection LINE inside `dst_pv` at `nom_c`!
-                promoted = _promote_projected_lines(builder, dst_pv, p_ax, nom_c, sheet_expr, nom_c, reserved_handles)
+                promoted = _promote_projected_lines(builder, dst_pv, p_ax, nom_c, sheet_expr, nom_c, reserved_handles, line_index=raw_axis_lines)
                 if promoted:
                     links.append(dict(
                         kind="side_angle_to_main_projection",

@@ -148,6 +148,34 @@ def _verify_view_invariants(builder, view_callouts, view_angles, vertices_by_ref
         if abs(p_nom - nom[direct]) > 1e-3 or abs((p_probe - p_nom) - (probe[direct] - nom[direct])) > 1e-4:
             return False
 
+    # Guard against tolerance-state inversion of positive reference dimensions in this view.
+    ref_callouts = [
+        c for c in view_callouts
+        if c.get("referenceOnly") and c.get("projection") and c.get("kind") not in ("angle", "radius")
+    ]
+    if ref_callouts and "Tol_State" in nom:
+        for ts in (0.0, 1.0):
+            env_ts = dict(nom)
+            env_ts["Tol_State"] = ts
+            for row in ordered:
+                if row.get("expr"):
+                    try:
+                        val = eval_expr(row["expr"], env_ts)
+                    except (ValueError, ZeroDivisionError, OverflowError):
+                        return False
+                    if not math.isfinite(val):
+                        return False
+                    env_ts[row["name"]] = val
+            for c in ref_callouts:
+                proj = c["projection"]
+                try:
+                    p_nom = eval_expr(proj, nom)
+                    p_ts = eval_expr(proj, env_ts)
+                except (ValueError, ZeroDivisionError, OverflowError):
+                    return False
+                if p_nom > 1e-3 and p_ts <= 1e-3:
+                    return False
+
     for model in view_angles:
         refs = model.get("vertexRefs")
         param = model.get("parameter")
@@ -418,12 +446,19 @@ def propagate_section_stations(builder, coverage, mutations):
 
             # 1b. Chain-root & downstream push propagation for remaining unclaimed U stations
             ordered_driven = [nm for nm in u_vars if nm in driven_u]
+            protected_u_vals = [builder.env[p] for p in u_vars if p in protected_stations]
+            min_u = builder.env[u_vars[0]] if u_vars else 0.0
+
+            def _crosses_protected(v1, v2):
+                lo_v, hi_v = (v1, v2) if v1 <= v2 else (v2, v1)
+                return any(lo_v + 1e-5 < pv < hi_v - 1e-5 for pv in protected_u_vals)
+
             for nm in u_vars:
                 if nm in driven_u or rows_by_name[nm].get("expr") or nm in design_controls or nm in protected_stations:
                     continue
                 val = builder.env[nm]
-                left_cands = [d for d in ordered_driven if builder.env[d] < val - 1e-6]
-                right_cands = [d for d in ordered_driven if builder.env[d] > val + 1e-6]
+                left_cands = [d for d in ordered_driven if builder.env[d] < val - 1e-6 and not _crosses_protected(builder.env[d], val)]
+                right_cands = [d for d in ordered_driven if builder.env[d] > val + 1e-6 and not _crosses_protected(val, builder.env[d])]
                 deps = dependents_of(nm)
                 has_downstream_dep = any(
                     d in rows_by_name and d in u_vars and builder.env[d] > val + 1e-6
@@ -441,11 +476,13 @@ def propagate_section_stations(builder, coverage, mutations):
                     anchor = left_cands[-1]
                     reason = "分段尺寸链下游顺推"
                 elif not left_cands and right_cands:
-                    # Upstream head between datum 0 and first driven station:
+                    # Upstream head between left datum/first station and first driven station:
                     # attach to right driven face only if closer to it (chamfer/feature on that shoulder)
-                    d_left = val
+                    left_barrier = max([min_u, *(pv for pv in protected_u_vals if pv < val - 1e-6)])
+                    d_left = max(0.0, val - left_barrier)
                     d_right = builder.env[right_cands[0]] - val
-                    if d_right < d_left and d_right <= max(5.0, 0.28 * builder.env[right_cands[0]]):
+                    head_span = max(builder.env[right_cands[0]] - left_barrier, 1.0)
+                    if d_right < d_left and d_right <= max(5.0, 0.28 * head_span):
                         anchor = right_cands[0]
                         kind = "axial_feature_attachment"
                         reason = "上游肩部特征附着"

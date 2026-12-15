@@ -1,7 +1,10 @@
 import ast
+from functools import lru_cache
+import io
 import json
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,30 +17,67 @@ from ezdxf.entities import factory
 from ezdxf.lldxf.extendedtags import ExtendedTags
 
 
-def eval_expr(expr: str, env: Dict[str, float]) -> float:
-    safe = {
-        "sin": lambda d: math.sin(math.radians(d)),
-        "cos": lambda d: math.cos(math.radians(d)),
-        "tan": lambda d: math.tan(math.radians(d)),
-        "sqrt": math.sqrt,
-        "abs": abs,
-        "pi": math.pi,
-    }
-    safe.update(env)
+def _deg_sin(d: float) -> float:
+    return math.sin(math.radians(d))
+
+
+def _deg_cos(d: float) -> float:
+    return math.cos(math.radians(d))
+
+
+def _deg_tan(d: float) -> float:
+    return math.tan(math.radians(d))
+
+
+_SAFE_BASE: Dict[str, Any] = {
+    "sin": _deg_sin,
+    "cos": _deg_cos,
+    "tan": _deg_tan,
+    "sqrt": math.sqrt,
+    "abs": abs,
+    "pi": math.pi,
+}
+_SAFE_FUNCS = ("sin", "cos", "tan", "sqrt", "abs")
+_ALLOWED_AST = (
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Load, ast.Constant,
+    ast.Call, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd,
+)
+_EMPTY_BUILTINS = {"__builtins__": {}}
+
+
+@lru_cache(maxsize=16384)
+def _compile_expr(expr: str):
     tree = ast.parse(expr, mode="eval")
     nodes = list(ast.walk(tree))
-    allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Load, ast.Constant,
-               ast.Call, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd)
-    if len(nodes) > 512 or any(not isinstance(n, allowed) for n in nodes):
+    if len(nodes) > 512 or any(not isinstance(n, _ALLOWED_AST) for n in nodes):
         raise ValueError("参数表达式只能包含数值、参数名和算术。")
+    names = []
+    seen = set()
     for n in nodes:
-        if isinstance(n, ast.Name) and n.id not in safe:
-            raise ValueError("未知参数：" + n.id)
-        if isinstance(n, ast.Constant) and type(n.value) not in (int, float):
+        if isinstance(n, ast.Name):
+            if n.id not in _SAFE_BASE and n.id not in seen:
+                seen.add(n.id)
+                names.append(n.id)
+        elif isinstance(n, ast.Constant) and type(n.value) not in (int, float):
             raise ValueError("参数表达式中的常量必须为数字。")
-        if isinstance(n, ast.Call) and (not isinstance(n.func, ast.Name) or n.func.id not in ("sin","cos","tan","sqrt","abs") or len(n.args) != 1):
+        elif isinstance(n, ast.Call) and (
+            not isinstance(n.func, ast.Name) or n.func.id not in _SAFE_FUNCS or len(n.args) != 1
+        ):
             raise ValueError("无效的参数函数。")
-    return float(eval(compile(tree, "<cad-formula>", "eval"), {"__builtins__": {}}, safe))
+    return compile(tree, "<cad-formula>", "eval"), tuple(names)
+
+
+def eval_expr(expr: str, env: Dict[str, float]) -> float:
+    code, names = _compile_expr(expr)
+    if not names:
+        return float(eval(code, _EMPTY_BUILTINS, _SAFE_BASE))
+    safe = _SAFE_BASE.copy()
+    for name in names:
+        try:
+            safe[name] = env[name]
+        except KeyError:
+            raise ValueError("未知参数：" + name) from None
+    return float(eval(code, _EMPTY_BUILTINS, safe))
 
 
 def is_parametric(expr: Any) -> bool:
@@ -52,9 +92,47 @@ def fmt_num(v: float) -> str:
     return f"{v:.12f}".rstrip("0").rstrip(".")
 
 
+_OBJECTS_SEC_RE = re.compile(r"(?m)^[ \t]*0\r?\nSECTION\r?\n[ \t]*2\r?\nOBJECTS\r?\n")
+_ENDSEC_RE = re.compile(r"(?m)^[ \t]*0\r?\nENDSEC\r?\n")
+_ACDBASSOC_OBJ_RE = re.compile(
+    r"(?m)^[ \t]*0\r?\nACDBASSOC[A-Z0-9_]*\r?\n(?:(?![ \t]*0\r?$)[^\r\n]*\r?\n[^\r\n]*\r?\n)*"
+)
+
+
+def strip_assoc_objects_dxf(path: Path) -> str:
+    """Strip AutoCAD internal ACDBASSOC* records from the OBJECTS section for fast read-only inspection."""
+    text = Path(path).read_text("utf-8", errors="ignore")
+    m_start = _OBJECTS_SEC_RE.search(text)
+    if not m_start:
+        return text
+    m_end = _ENDSEC_RE.search(text, m_start.end())
+    if not m_end:
+        return text
+    objects_body = text[m_start.end():m_end.start()]
+    if "ACDBASSOC" not in objects_body:
+        return text
+    cleaned = _ACDBASSOC_OBJ_RE.sub("", objects_body)
+    return text[:m_start.end()] + cleaned + text[m_end.start():]
+
+
+def read_dxf_fast(path: Path, lock=None):
+    """Read an AutoCAD-exported DXF while skipping unused ACDBASSOC* solver objects."""
+    try:
+        cleaned = strip_assoc_objects_dxf(path)
+        if lock is not None:
+            with lock:
+                return ezdxf.read(io.StringIO(cleaned))
+        return ezdxf.read(io.StringIO(cleaned))
+    except (OSError, ezdxf.DXFError, ValueError):
+        if lock is not None:
+            with lock:
+                return ezdxf.readfile(path)
+        return ezdxf.readfile(path)
+
+
 class ParametricDrawingBuilder:
-    def __init__(self, base_dxf: Path):
-        self.doc = ezdxf.readfile(base_dxf)
+    def __init__(self, base_dxf: Path, doc=None):
+        self.doc = doc if doc is not None else ezdxf.readfile(base_dxf)
         self.msp = self.doc.modelspace()
         self.vars_list: List[Dict[str, Any]] = []
         self.audit_vars: List[Dict[str, Any]] = []
@@ -1185,7 +1263,7 @@ class ParametricDrawingBuilder:
             '(setvar "DIMASSOC" 2)\n'
             '(setvar "CONSTRAINTNAMEFORMAT" 1)\n'
             '(setq oldtrust (getvar "TRUSTEDPATHS"))\n'
-            f'(setvar "TRUSTEDPATHS" (strcat oldtrust ";{q_eng}"))\n'
+            f'(if (not (vl-string-search "{q_eng}" oldtrust)) (setvar "TRUSTEDPATHS" (strcat oldtrust ";{q_eng}")))\n'
             f'(command "_.NETLOAD" "{dll.as_posix()}")\n'
             '(setvar "TRUSTEDPATHS" oldtrust)\n'
             'PARAMBUILD\n'
@@ -1202,7 +1280,7 @@ class ParametricDrawingBuilder:
 
         text = run_accore(
             prep_dxf, scr, log, timeout=timeout,
-            extra_env={"PARAM_SPEC_JSON":str(spec_json)},
+            extra_env={"PARAM_SPEC_JSON":str(spec_json), "GEARBOT_DISABLE_LIVE_READOUTS":"1"},
         )
         return out_dwg, out_dxf, text
 
@@ -1228,13 +1306,15 @@ def cold_reload_mutate(
     if run_paramsync or load_live_sync:
         lines.extend([
             '(setq oldtrust (getvar "TRUSTEDPATHS"))',
-            f'(setvar "TRUSTEDPATHS" (strcat oldtrust ";{q_eng}"))',
+            f'(if (not (vl-string-search "{q_eng}" oldtrust)) (setvar "TRUSTEDPATHS" (strcat oldtrust ";{q_eng}")))',
             f'(command "_.NETLOAD" "{dll.as_posix()}")',
             '(setvar "TRUSTEDPATHS" oldtrust)',
         ])
     extra_env = {"GEARBOT_CAD_BATCH":"1"}
     if load_live_sync:
         extra_env["GEARBOT_VERIFY_LIVE"]="1"
+    else:
+        extra_env["GEARBOT_DISABLE_LIVE_READOUTS"]="1"
     if (run_paramsync or load_live_sync) and len(mutations)>80:
         edits = out_dwg.with_suffix(".edits.json")
         edits.write_text(json.dumps(mutations,allow_nan=False),encoding="utf-8")
@@ -1256,7 +1336,14 @@ def cold_reload_mutate(
         "_Y",
     ])
     scr.write_text("\n".join(lines) + "\n", encoding="ascii")
-    result = run_accore(dwg_path, scr, log, timeout=timeout or min(750,300+len(mutations)//2), extra_env=extra_env)
+    # Open an isolated copy so concurrent accoreconsole workers never trigger AutoCAD IsReadOnly locks.
+    in_dwg = out_dwg.with_suffix(".in.dwg")
+    import shutil
+    shutil.copyfile(dwg_path, in_dwg)
+    try:
+        result = run_accore(in_dwg, scr, log, timeout=timeout or min(750,300+len(mutations)//2), extra_env=extra_env)
+    finally:
+        in_dwg.unlink(missing_ok=True)
     if "GEARBOT_CAD_EDITS" in extra_env and f"GBEDIT_OK {len(mutations)}" not in result:
         raise ValueError("复载时未能写入全部试改参数。")
     return result

@@ -30,6 +30,25 @@ def _samples(paths):
     return np.concatenate(segments)
 
 
+def _dedup_templates(templates):
+    """Drop byte/point-identical font exemplars while keeping every distinct glyph shape."""
+    unique = []
+    by_char = defaultdict(list)
+    for char, exemplar in templates:
+        ex = np.ascontiguousarray(exemplar, dtype=np.float64)
+        e2 = np.einsum('ij,ij->i', ex, ex)
+        duplicate = False
+        for prev_ex, prev_e2 in by_char[char]:
+            if prev_ex.shape == ex.shape and np.allclose(prev_ex, ex, atol=1e-4, rtol=0.0):
+                duplicate = True
+                break
+        if not duplicate:
+            item = (char, ex, e2)
+            by_char[char].append((ex, e2))
+            unique.append(item)
+    return tuple(unique)
+
+
 @lru_cache(maxsize=1)
 def _templates():
     from engine.cad_tools import CAD_DIR
@@ -48,7 +67,7 @@ def _templates():
                     templates.append(('Ø' if char=='⌀' else char,_samples(paths)))
         except (OSError,ValueError,shapefile.ShapeFileException):
             continue
-    return templates
+    return _dedup_templates(templates)
 
 
 @lru_cache(maxsize=1)
@@ -69,7 +88,22 @@ def _alpha_templates():
                     templates.append((char,_samples(paths)))
         except (OSError,ValueError,shapefile.ShapeFileException):
             continue
-    return templates
+    return _dedup_templates(templates)
+
+
+def _fast_p96(arr):
+    """Exact linear-interpolated 96th percentile matching numpy.percentile(..., 96)."""
+    n = arr.size
+    if n <= 1:
+        return float(arr[0]) if n == 1 else 0.0
+    s = np.sort(arr)
+    pos = 0.96 * (n - 1)
+    lo = int(pos)
+    hi = lo + 1
+    if hi >= n:
+        return float(s[n - 1])
+    frac = pos - lo
+    return float(s[lo] + frac * (s[hi] - s[lo]))
 
 
 def _groups(items, axis, gap):
@@ -85,15 +119,19 @@ def _groups(items, axis, gap):
 
 
 def _match_templates(group, templates, cutoff=.092):
-    points=_samples([item[2] for item in group])
+    points=np.ascontiguousarray(_samples([item[2] for item in group]),dtype=np.float64)
+    p2=np.einsum('ij,ij->i',points,points)
     best={}
-    for char,exemplar in templates:
-        distances=np.linalg.norm(points[:,None]-exemplar[None,:],axis=2)
-        m0,m1=distances.min(0),distances.min(1)
-        chamfer=float((m0.mean()+m1.mean())/2)
-        h96=float(max(np.percentile(m0,96),np.percentile(m1,96)))
+    for char,exemplar,e2 in templates:
+        d2=p2[:,None]+e2[None,:]-2.0*(points@exemplar.T)
+        m0=np.sqrt(np.maximum(0.0,d2.min(0)))
+        m1=np.sqrt(np.maximum(0.0,d2.min(1)))
+        chamfer=float((m0.mean()+m1.mean())*0.5)
+        h96=max(_fast_p96(m0),_fast_p96(m1))
         score=.82*chamfer+.18*h96
-        best[char]=min(best.get(char,math.inf),score)
+        prev=best.get(char)
+        if prev is None or score<prev:
+            best[char]=score
     if not best:
         return []
     floor=min(best.values())
@@ -169,7 +207,7 @@ def _alpha_char(group, height, allowed):
             return 0.020,'I'
     if w>1.28*height or h>.1+1.35*height or h<.62*height:
         return None
-    subset=[(c,t) for c,t in _alpha_templates() if c in allowed]
+    subset=[t for t in _alpha_templates() if t[0] in allowed]
     hits=_match_templates(group,subset,cutoff=.095)
     return hits[0] if hits else None
 
@@ -364,7 +402,8 @@ def _match_word(word_groups, word, height):
     return total/len(word)
 
 
-def stroke_numbers(entities, size, turn=0, *, allow_radius=False, allow_degree=False, allow_limit_words=True):
+def stroke_numbers(entities, size, turn=0, *, allow_radius=False, allow_degree=False, allow_limit_words=True,
+                   require_degree=False, require_radius=False):
     """Return bounded line-level readings without choosing between similar digits."""
     traces=[]
     limit=max(.34,1.55*size)
@@ -516,6 +555,10 @@ def stroke_numbers(entities, size, turn=0, *, allow_radius=False, allow_degree=F
             suffix='°'
             deg_cost=0.015
             core=core[:-1]
+        if require_radius and not prefix:
+            continue
+        if require_degree and not suffix and not any(_is_degree_ring(g,height,by0) for g in core):
+            continue
         if len(core)<(1 if (prefix or suffix) else 2):
             continue
         beam=[(0.,'')]
@@ -603,15 +646,18 @@ def stroked_scale_notes(space, page):
         groups=_groups(line_items,0,max(.02,.03*height))
         if not 8<=len(groups)<=30:
             continue
-        # Scan sequentially for 'SCALE' followed by 'N:M'.
+        # Scan sequentially for 'SCALE' followed by 'N:M'. Pre-check colon presence first.
+        colon_positions={k for k,g in enumerate(groups) if _is_colon(g,height)}
+        if not colon_positions:
+            continue
         for start in range(len(groups)-7):
+            tail_colons=[k-(start+5) for k in range(start+6,min(len(groups),start+12)) if k in colon_positions]
+            if not tail_colons:
+                continue
             if _match_word(groups[start:start+5],SCALE_WORD,height) is None:
                 continue
             tail=groups[start+5:start+12]
-            colon_idx=[k for k,g in enumerate(tail) if _is_colon(g,height)]
-            if not colon_idx:
-                continue
-            ci=colon_idx[0]
+            ci=tail_colons[0]
             left_g=tail[:ci]
             right_g=[]
             for g in tail[ci+1:]:

@@ -190,10 +190,14 @@ def solve_affine_control(expr, builder, control, target_name, weight):
     if c0_ast is not None and c1_ast is not None:
         c0_s = simplify_ast(c0_ast)
         c1_s = simplify_ast(c1_ast)
-        f0 = ast.unparse(c0_s)
-        if isinstance(c1_s, ast.Constant) or (isinstance(c1_s, ast.UnaryOp) and isinstance(c1_s.operand, ast.Constant)):
-            return simplify_expr(f'(({target_name})-({f0}))/({ast.unparse(c1_s)})')
-        return simplify_expr(f'(({target_name})-({f0}))/({ast.unparse(c1_s)})')
+        c1_str = ast.unparse(c1_s)
+        try:
+            c1_val = eval_expr(c1_str, builder.env)
+        except (ValueError, ZeroDivisionError, OverflowError):
+            c1_val = 0.0
+        if abs(c1_val) >= 1e-12:
+            f0 = ast.unparse(c0_s)
+            return simplify_expr(f'(({target_name})-({f0}))/({c1_str})')
     f0 = simplify_expr(without_control(expr, control))
     f1 = simplify_expr(substitute_control(expr, control, '1'))
     others = [name for name in dict.fromkeys(IDENTIFIER.findall(expr))

@@ -301,7 +301,8 @@ def render_angle(builder,mark,name,tolerance,flanks,anchor,view=None):
     return dict(kind='angle',handle=handle,page=mark.page,view=view or f'P{mark.page}',parameter=name,parameters=[name],
                 directControl=name,scale=1,precision=label.precision,sourceText=label.text,wholeDimension=True,
                 projection=name,automatic=True,hiddenSourceHandles=hidden,adaptivePrecision=not tolerance,
-                outsideLabel=bool(getattr(mark,'outside_label',False)),**tolerance)
+                outsideLabel=bool(getattr(mark,'outside_label',False)),
+                outsideArrows=bool(getattr(mark,'outside_arrows',False)),**tolerance)
 
 
 def compile_profile(builder,profile,mutations,index,review,pages,witnessed_fills=None):
@@ -487,8 +488,221 @@ def _orient_outward(p0, p1, expr0, expr1, center, tip):
     return expr0,expr1
 
 
-def bind_section_angles(builder, pages, single_angles, coverage, mutations, witnessed_fills=None):
-    """Bind single-flank angular dimensions onto already-inferred section contours."""
+def _preserves_view_callouts(builder, trial_env, view_name, existing_callouts):
+    """Ensure mutating a newly bound angle does not drift already-bound dimensions in the same view."""
+    if not existing_callouts:
+        return True
+    for c in existing_callouts:
+        if c.get('referenceOnly') or c.get('kind') in ('angle', 'radius'):
+            continue
+        if c.get('view') != view_name:
+            continue
+        proj = c.get('projection')
+        direct = c.get('directControl')
+        if not proj or not direct or direct not in trial_env:
+            continue
+        try:
+            p_nom = eval_expr(proj, builder.env)
+            p_tri = eval_expr(proj, trial_env)
+        except (ValueError, ZeroDivisionError, OverflowError):
+            return False
+        if abs(p_nom - builder.env[direct]) > 1e-3 or abs(p_tri - trial_env[direct]) > 1e-3:
+            return False
+    return True
+
+
+def _bind_dual_sloped_angle(builder, mark, sections, vertices, design_names, claimed_controls, mutations,
+                            used_counter, witnessed_fills, existing_callouts=()):
+    """Bind an included angle between two sloped flanks on the same inferred section (e.g. 60°/120° V-grooves or cones)."""
+    f0, f1 = mark.flanks
+    center = mark.center
+    if center is None:
+        return None
+    e0a, e0b = f0.ends
+    e1a, e1b = f1.ends
+    xs = (e0a.x, e0b.x, e1a.x, e1b.x)
+    ys = (e0a.y, e0b.y, e1a.y, e1b.y)
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+
+    matched_row = None
+    hits0, hits1 = [], []
+    for row in sections:
+        if row['page'] != mark.page:
+            continue
+        l, b, r, t = row['boundsMm']
+        if not (min_x >= l - 3.0 and max_x <= r + 3.0 and min_y >= b - 3.0 and max_y <= t + 3.0):
+            continue
+        h0 = _collinear_section_angles(row, f0, vertices, builder)
+        h1 = _collinear_section_angles(row, f1, vertices, builder)
+        if not h0 or not h1:
+            continue
+        a0s = {a for _, _, a, _, _ in h0}
+        a1s = {a for _, _, a, _, _ in h1}
+        if a0s & a1s or (a0s | a1s) & claimed_controls:
+            continue
+        matched_row, hits0, hits1 = row, h0, h1
+        break
+    if matched_row is None:
+        return None
+
+    def _span_refs(flank, hits):
+        s0, s1 = flank.ends
+        sdir = (s1 - s0).normalize()
+        refs = [ref for _, _, _, r0, r1 in hits for ref in (r0, r1)]
+        def proj(ref):
+            vr = vertices[ref]
+            return (Vec2(vr['ax'] + vr['vx'], vr['ay'] + vr['vy']) - s0).dot(sdir)
+        ra, rb = min(refs, key=proj), max(refs, key=proj)
+        pa = Vec2(vertices[ra]['ax'] + vertices[ra]['vx'], vertices[ra]['ay'] + vertices[ra]['vy'])
+        pb = Vec2(vertices[rb]['ax'] + vertices[rb]['vx'], vertices[rb]['ay'] + vertices[rb]['vy'])
+        return (ra, rb), pa, pb
+
+    refs0, p0a, p0b = _span_refs(f0, hits0)
+    refs1, p1a, p1b = _span_refs(f1, hits1)
+    tip0, tip1 = mark.source_arrows[0][0], mark.source_arrows[1][0]
+    v0 = (p0b - p0a) if (p0b - p0a).normalize().dot((tip0 - center).normalize()) >= 0 else (p0a - p0b)
+    v1 = (p1b - p1a) if (p1b - p1a).normalize().dot((tip1 - center).normalize()) >= 0 else (p1a - p1b)
+    if v0.magnitude < 1e-4 or v1.magnitude < 1e-4:
+        return None
+    chord_ang = angle_between(v0, v1)
+    if abs(chord_ang - mark.label.value) > 1.5:
+        return None
+
+    cur0s = [builder.env[a] for _, _, a, _, _ in hits0]
+    cur1s = [builder.env[a] for _, _, a, _, _ in hits1]
+    if max(cur0s) - min(cur0s) > 1.2 or max(cur1s) - min(cur1s) > 1.2:
+        return None
+    cur0 = sum(cur0s) / len(cur0s)
+    cur1 = sum(cur1s) / len(cur1s)
+    name = f"P{mark.page}_Angle{used_counter}"
+
+    candidate_assignments = []
+    # Symmetric dual-flank angles (V-grooves, countersinks, center-drills)
+    if abs(cur0 + cur1) <= 2.5 and abs(cur0) >= 1.0:
+        s0 = 1.0 if cur0 >= 0 else -1.0
+        s1 = 1.0 if cur1 >= 0 else -1.0
+        if abs(abs(cur0 - cur1) - mark.label.value) <= 3.0:
+            assign = {}
+            for _, _, a, _, _ in hits0:
+                assign[a] = f"({s0:g})*({name}/2)"
+            for _, _, a, _, _ in hits1:
+                assign[a] = f"({s1:g})*({name}/2)"
+            candidate_assignments.append(assign)
+        if abs((180.0 - abs(cur0 - cur1)) - mark.label.value) <= 3.0:
+            assign = {}
+            for _, _, a, _, _ in hits0:
+                assign[a] = f"({s0:g})*(90-({name}/2))"
+            for _, _, a, _, _ in hits1:
+                assign[a] = f"({s1:g})*(90-({name}/2))"
+            candidate_assignments.append(assign)
+    else:
+        # Asymmetric dual-flank angles: hold flank 0 fixed and vary flank 1 by delta angle
+        for sign in (1.0, -1.0):
+            assign = {}
+            for _, _, a, _, _ in hits1:
+                assign[a] = f"({builder.env[a]:.10g})+({sign:g})*({name}-({mark.label.value:g}))"
+            candidate_assignments.append(assign)
+
+    if not candidate_assignments:
+        return None
+
+    rows_by_name = {v['name']: v for v in builder.vars_list}
+    snap_names = set(rows_by_name)
+    snap_tol_state = builder._has_tol_state
+
+    for assignments in candidate_assignments:
+        snap_prev = {k: (rows_by_name[k].copy(), mutations.get(k)) for k in assignments}
+        def rollback_dual():
+            added = [row['name'] for row in builder.vars_list if row['name'] not in snap_names]
+            for k in added:
+                builder.env.pop(k, None)
+                mutations.pop(k, None)
+            builder.vars_list[:] = [row for row in builder.vars_list if row['name'] in snap_names]
+            builder.tol_vars.pop(name, None)
+            builder.metadata['tolerances'] = [r for r in builder.metadata['tolerances'] if r['name'] != name]
+            builder._has_tol_state = snap_tol_state
+            for k, (old_row, old_mut) in snap_prev.items():
+                rows_by_name[k].clear()
+                rows_by_name[k].update(old_row)
+                if 'value' in old_row and 'expr' not in old_row:
+                    builder.env[k] = old_row['value']
+                if old_mut is not None:
+                    mutations[k] = old_mut
+            refresh_variables(builder)
+
+        tolerance = register_driven_size(builder, name, mark.label, mutations, assignments, step=1.0)
+        if tolerance is None:
+            rollback_dual()
+            continue
+
+        e0_0, e0_1 = _vertex_sheet_expr(vertices[refs0[0]]), _vertex_sheet_expr(vertices[refs0[1]])
+        e1_0, e1_1 = _vertex_sheet_expr(vertices[refs1[0]]), _vertex_sheet_expr(vertices[refs1[1]])
+        nom_v0 = _eval_sheet_pt(e0_1, builder.env) - _eval_sheet_pt(e0_0, builder.env)
+        nom_v1 = _eval_sheet_pt(e1_1, builder.env) - _eval_sheet_pt(e1_0, builder.env)
+        if nom_v0.magnitude < 1e-4 or nom_v1.magnitude < 1e-4:
+            rollback_dual()
+            continue
+        trial_key = (
+            tolerance['deviations'][0] if tolerance.get('deviations')
+            else tolerance['limits'][0] if tolerance.get('limits')
+            else name
+        )
+        trial_env = {**builder.env, trial_key: mutations[trial_key]}
+        for vrow in builder.vars_list:
+            if vrow.get('expr'):
+                trial_env[vrow['name']] = eval_expr(vrow['expr'], trial_env)
+        tri_v0 = _eval_sheet_pt(e0_1, trial_env) - _eval_sheet_pt(e0_0, trial_env)
+        tri_v1 = _eval_sheet_pt(e1_1, trial_env) - _eval_sheet_pt(e1_0, trial_env)
+        if tri_v0.magnitude < 1e-4 or tri_v1.magnitude < 1e-4 or nom_v0.dot(tri_v0) <= 0 or nom_v1.dot(tri_v1) <= 0:
+            rollback_dual()
+            continue
+        nom_ang = angle_between(nom_v0, nom_v1)
+        tri_ang = angle_between(tri_v0, tri_v1)
+        if builder.env[name] <= 90:
+            nom_ang = min(nom_ang, 180 - nom_ang)
+            tri_ang = min(tri_ang, 180 - tri_ang)
+        else:
+            nom_ang = max(nom_ang, 180 - nom_ang)
+            tri_ang = max(tri_ang, 180 - tri_ang)
+        tol_ok = abs(nom_ang - builder.env[name]) <= 0.025 and abs(tri_ang - trial_env[name]) <= 0.025
+        if tol_ok and 'Tol_State' in builder.env:
+            for ts in (0.0, 1.0):
+                env_ts = {**builder.env, 'Tol_State': ts}
+                for vrow in builder.vars_list:
+                    if vrow.get('expr'):
+                        env_ts[vrow['name']] = eval_expr(vrow['expr'], env_ts)
+                tv0 = _eval_sheet_pt(e0_1, env_ts) - _eval_sheet_pt(e0_0, env_ts)
+                tv1 = _eval_sheet_pt(e1_1, env_ts) - _eval_sheet_pt(e1_0, env_ts)
+                if tv0.magnitude < 1e-3 or tv1.magnitude < 1e-3 or nom_v0.dot(tv0) <= 0 or nom_v1.dot(tv1) <= 0:
+                    tol_ok = False
+                    break
+        if not tol_ok or not _preserves_view_callouts(builder, trial_env, matched_row['view'], existing_callouts):
+            rollback_dual()
+            continue
+
+        claimed_controls.update(assignments)
+        design_names.add(name)
+        o_pt0a, o_pt0b = _eval_sheet_pt(e0_0, builder.env), _eval_sheet_pt(e0_1, builder.env)
+        o_pt1a, o_pt1b = _eval_sheet_pt(e1_0, builder.env), _eval_sheet_pt(e1_1, builder.env)
+        oriented0 = _orient_outward(o_pt0a, o_pt0b, e0_0, e0_1, center, tip0)
+        oriented1 = _orient_outward(o_pt1a, o_pt1b, e1_0, e1_1, center, tip1)
+        l, b, _, _ = matched_row['boundsMm']
+        anchor = (min(l, center.x, mark.label.box[0]) - 20, min(b, center.y, mark.label.box[1]) - 20)
+        row_out = render_angle(builder, mark, name, tolerance, [oriented0, oriented1], anchor, view=matched_row['view'])
+        if witnessed_fills is not None:
+            witnessed_fills.append((row_out, mark.source_arrows))
+        mark.review.update(status='candidate', reason='awaitingReload', dimensionHandle=row_out['handle'],
+                           parameters=[name], view=matched_row['view'])
+        def _pack_ref(pair):
+            return (pair[0][0], pair[0][1], pair[1][1]) if pair[0][0] == pair[1][0] else (pair[0], pair[1])
+        model_entry = dict(parameter=name, vertexRefs=[_pack_ref(refs0), _pack_ref(refs1)])
+        return row_out, model_entry
+    return None
+
+
+def bind_section_angles(builder, pages, single_angles, coverage, mutations, witnessed_fills=None, existing_callouts=()):
+    """Bind single-flank and dual-sloped angular dimensions onto already-inferred section contours."""
     if not single_angles:
         return [],[]
     vertices={(r['handle'],r['edge']+r['endpoint']):r for r in builder.bind_vertices if not r.get('dimensionGuide')}
@@ -504,7 +718,17 @@ def bind_section_angles(builder, pages, single_angles, coverage, mutations, witn
             continue
         f0,f1=mark.flanks
         o0,o1=_is_orthogonal(f0.vector),_is_orthogonal(f1.vector)
-        if o0==o1:
+        if o0 and o1:
+            continue
+        if not o0 and not o1:
+            dual_res=_bind_dual_sloped_angle(
+                builder, mark, sections, vertices, design_names, claimed_controls, mutations,
+                used_counter+1, witnessed_fills, existing_callouts=existing_callouts,
+            )
+            if dual_res is not None:
+                used_counter+=1
+                callouts.append(dual_res[0])
+                verified.append(dual_res[1])
             continue
         ref_flank,slope_flank=(f0,f1) if o0 else (f1,f0)
         ref_ray,slope_ray=(mark.rays[0],mark.rays[1]) if o0 else (mark.rays[1],mark.rays[0])
@@ -727,7 +951,11 @@ def bind_section_angles(builder, pages, single_angles, coverage, mutations, witn
         # Verify nominal, trial, and tolerance-extreme angles (and guard against sign flips).
         nom_s=_eval_sheet_pt(s_expr1,builder.env)-_eval_sheet_pt(s_expr0,builder.env)
         nom_r=_eval_sheet_pt(r_expr1,builder.env)-_eval_sheet_pt(r_expr0,builder.env)
-        trial_key=tolerance['deviations'][0] if tolerance.get('deviations') else name
+        trial_key=(
+            tolerance['deviations'][0] if tolerance.get('deviations')
+            else tolerance['limits'][0] if tolerance.get('limits')
+            else name
+        )
         trial_env={**builder.env,trial_key:mutations[trial_key]}
         for vrow in builder.vars_list:
             if vrow.get('expr'):
@@ -753,7 +981,8 @@ def bind_section_angles(builder, pages, single_angles, coverage, mutations, witn
                 if ts_s.magnitude<1e-3 or nom_s.dot(ts_s)<=0:
                     tol_ok=False
                     break
-        if not tol_ok or abs(nom_ang-builder.env[name])>.025 or abs(tri_ang-trial_env[name])>.025:
+        if (not tol_ok or abs(nom_ang-builder.env[name])>.025 or abs(tri_ang-trial_env[name])>.025
+                or not _preserves_view_callouts(builder, trial_env, matched_row['view'], existing_callouts)):
             rollback_angle()
             continue
 

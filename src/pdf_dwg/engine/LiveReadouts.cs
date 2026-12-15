@@ -16,6 +16,7 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
     private readonly HashSet<Document> documents = new HashSet<Document>();
     private readonly HashSet<Database> queued = new HashSet<Database>();
     private readonly HashSet<Database> pendingOnCommand = new HashSet<Database>();
+    private readonly HashSet<Database> pendingOnRegen = new HashSet<Database>();
     private readonly Dictionary<Database, int> idleRetries = new Dictionary<Database, int>();
     private bool updating;
 
@@ -67,6 +68,7 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
         document.CommandEnded -= CommandEnded;
         queued.Remove(document.Database);
         pendingOnCommand.Remove(document.Database);
+        pendingOnRegen.Remove(document.Database);
         idleRetries.Remove(document.Database);
     }
 
@@ -78,6 +80,7 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
         if (!updating && variable != null && !String.IsNullOrEmpty(variable.Name))
         {
             queued.Add(variable.Database);
+            pendingOnRegen.Add(variable.Database);
             idleRetries[variable.Database] = 2;
         }
     }
@@ -86,8 +89,15 @@ public sealed class GearBotLiveReadouts : IExtensionApplication
     {
         var document = sender as Document;
         if (document == null) return;
+        string cmd = args.GlobalCommandName ?? "";
         if (pendingOnCommand.Remove(document.Database))
             queued.Add(document.Database);
+        if ((String.Equals(cmd, "DIMREGEN", StringComparison.OrdinalIgnoreCase)
+             || String.Equals(cmd, "REGENALL", StringComparison.OrdinalIgnoreCase))
+            && pendingOnRegen.Remove(document.Database))
+        {
+            queued.Add(document.Database);
+        }
         Update(document, false);
     }
 

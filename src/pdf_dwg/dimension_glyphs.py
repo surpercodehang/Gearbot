@@ -25,9 +25,18 @@ class TextRun:
     characters: list
 
 
+_PDF_RUNS_CACHE = {}
+
+
 def pdf_text_runs(pages, source=Path('source.pdf')):
     if not source.is_file():
         return {}
+    resolved = source.resolve()
+    st = resolved.stat()
+    key = (str(resolved), st.st_mtime_ns, st.st_size, tuple((p['page'], p['x']) for p in pages))
+    cached = _PDF_RUNS_CACHE.get(key)
+    if cached is not None:
+        return cached
     result = {}
     k = 25.4/72
     with pymupdf.open(source) as doc:
@@ -49,6 +58,9 @@ def pdf_text_runs(pages, source=Path('source.pdf')):
                                         bounds(line['bbox']),Vec2(offset+x*k,(pg.rect.height-y)*k),direction,
                                         [(c['c'],bounds(c['bbox'])) for c in chars]))
             result[sheet['page']]=runs
+    if len(_PDF_RUNS_CACHE) > 16:
+        _PDF_RUNS_CACHE.clear()
+    _PDF_RUNS_CACHE[key] = result
     return result
 
 
@@ -130,21 +142,28 @@ def union_boxes(boxes):
 
 def locate_runs(entities,runs):
     matches={}
+    prepared=[]
+    by_compact={}
+    for run in runs:
+        cand=compact(run.text)
+        b,t=axis_range(run.box,run.direction.orthogonal())
+        tol=max(.28,.53*(t-b))
+        item=(cand,run,tol)
+        prepared.append(item)
+        by_compact.setdefault(cand,[]).append(item)
     for entity in entities:
         text=compact(entity.plain_text())
         insert=Vec2(entity.dxf.insert)
         marked=text.lstrip(SIGNS)
         choices=[]
-        for run in runs:
-            candidate=compact(run.text)
+        for cand,run,tol in by_compact.get(text,()):
             offset=run.origin-insert
-            b,t=axis_range(run.box,run.direction.orthogonal())
-            if abs(offset.det(run.direction))>max(.28,.53*(t-b)):
-                continue
-            if text==candidate and abs(offset.dot(run.direction))<.45:
+            if abs(offset.det(run.direction))<=tol and abs(offset.dot(run.direction))<.45:
                 choices.append((offset.magnitude,run))
-            elif marked!=text and candidate==marked:
-                if 0<offset.dot(run.direction)<16:
+        if marked!=text:
+            for cand,run,tol in by_compact.get(marked,()):
+                offset=run.origin-insert
+                if abs(offset.det(run.direction))<=tol and 0<offset.dot(run.direction)<16:
                     choices.append((offset.magnitude,run))
         if choices:
             matches[entity.dxf.handle]=min(choices,key=lambda entry:entry[0])[1]
@@ -243,7 +262,7 @@ def recover_runs(entities,runs,ink_for):
             body=f"{rad_prefix}{nominal}±{amount}"
             if wrapped:
                 body=f"({body})"
-        elif circle and re.fullmatch(DECIMAL,inner):
+        elif not rad_prefix and not wrapped and re.fullmatch(rf'(?:[ØøΦφ⌀]\s*)?{DECIMAL}',inner):
             body=inner
             small=[]
             for other in entities:
@@ -253,24 +272,50 @@ def recover_runs(entities,runs,ink_for):
                 u,v=axis_range(hit.box,axis)
                 low,high=axis_range(hit.box,normal)
                 if hi-.05<=u<hi+2.9*size and high-low<.72*size and b-.25*size<low< t:
-                    if re.fullmatch(rf'[+-−]|{DECIMAL}',hit.text.strip()):
+                    tok=hit.text.strip()
+                    if re.fullmatch(rf'[+-−]|(?:[+-−]\s*)?{DECIMAL}',tok):
                         small.append(((low+high)/2,u,hit,other))
             offsets=[]
+            used_small=set()
             for cross,along,sign,symbol in small:
-                if sign.text not in ('+','-','−'):
-                    continue
-                sign_end=axis_range(sign.box,axis)[1]
-                values=[(abs(start-sign_end),digit,value) for y,start,digit,value in small
-                        if abs(y-cross)<.2*size and re.fullmatch(DECIMAL,digit.text) and abs(start-sign_end)<.3*size]
-                if values:
-                    _,digit,value=min(values,key=lambda match:match[0])
-                    offsets.append((cross,sign.text.replace('−','-')+digit.text,sign,digit,symbol,value))
+                tok=sign.text.strip()
+                if tok in ('+','-','−'):
+                    sign_end=axis_range(sign.box,axis)[1]
+                    values=[(abs(start-sign_end),digit,value) for y,start,digit,value in small
+                            if abs(y-cross)<.2*size and re.fullmatch(DECIMAL,digit.text.strip()) and abs(start-sign_end)<.3*size]
+                    if values:
+                        _,digit,value=min(values,key=lambda match:match[0])
+                        offsets.append((cross,along,tok.replace('−','-')+digit.text.strip(),[sign,digit],[symbol,value]))
+                        used_small.update((symbol.dxf.handle,value.dxf.handle))
+                elif re.fullmatch(rf'[+-−]\s*{DECIMAL}',tok) and symbol.dxf.handle not in used_small:
+                    offsets.append((cross,along,re.sub(r'\s+','',tok.replace('−','-')),[sign],[symbol]))
+                    used_small.add(symbol.dxf.handle)
+            # Allow one unsigned zero deviation (ISO fits such as +0.021 / 0 or 0 / -0.025)
+            # strictly aligned horizontally with the signed partner and preserving upper > lower.
+            if len(offsets)==1:
+                ref_cross,ref_along,ref_str,_,_=offsets[0]
+                ref_val=float(ref_str.replace(',','.'))
+                for cross,along,zero_hit,zero_ent in small:
+                    if zero_ent.dxf.handle in used_small:
+                        continue
+                    zt=zero_hit.text.strip().replace(',','.')
+                    if (re.fullmatch(r'0(?:\.0+)?',zt) and abs(cross-ref_cross)>=.25*size
+                            and abs(along-ref_along)<=.85*size):
+                        above=cross>ref_cross
+                        if (above and ref_val<0) or (not above and ref_val>0):
+                            offsets.append((cross,along,'+0' if above else '-0',[zero_hit],[zero_ent]))
+                            used_small.add(zero_ent.dxf.handle)
+                            break
             if len(offsets)==2:
                 offsets.sort(reverse=True,key=lambda row:row[0])
-                body+=f' {offsets[0][1]}/{offsets[1][1]}'
-                source.extend(e for row in offsets for e in row[-2:])
-                box=union_boxes([box,*[hit.box for row in offsets for hit in row[2:4]]])
-                consumed.update(x.dxf.handle for x in source)
+                # Require two distinct vertically stacked lines (upper above lower) with upper > lower.
+                hi_val=float(offsets[0][2].replace(',','.'))
+                lo_val=float(offsets[1][2].replace(',','.'))
+                if offsets[0][0]-offsets[1][0]>=.22*size and hi_val>lo_val:
+                    body+=f' {offsets[0][2]}/{offsets[1][2]}'
+                    source.extend(e for row in offsets for e in row[4])
+                    box=union_boxes([box,*[hit.box for row in offsets for hit in row[3]]])
+                    consumed.update(x.dxf.handle for x in source)
         elif lead_signs:
             body=f"{rad_prefix}{inner}"
             if wrapped:

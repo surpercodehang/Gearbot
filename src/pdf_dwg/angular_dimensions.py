@@ -1,32 +1,93 @@
 """Find angular dimensions from labels, arcs, witness rays and material flanks."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
+import weakref
 
 from ezdxf import bbox
 from ezdxf.math import Vec2
 
 from automatic_dimensions import ALIGN, Label, arrow_from, arrow_strokes, collect_evidence, ink_in_box
-from dimension_glyphs import DECIMAL, pdf_text_runs, recover_runs
+from dimension_glyphs import DECIMAL, SIGNS, pdf_text_runs, recover_runs
 from drawing_topology import read_stroke
 from stroke_readouts import stroke_numbers
 
 
-ANGLE = re.compile(rf'(?P<value>{DECIMAL})\s*°(?:\s*±\s*(?P<tolerance>{DECIMAL})\s*°?)?')
+ANGLE = re.compile(rf'(?P<ref>\()?\s*(?P<signs>[{re.escape(SIGNS)}\s]*)(?P<value>{DECIMAL})\s*°(?:\s*±\s*(?P<tolerance>{DECIMAL})\s*°?)?\s*(?P<ref_end>\))?')
+_PAGE_STROKES_CACHE = weakref.WeakKeyDictionary()
 
 
 @dataclass
 class Segment:
     entity: object
     ends: tuple
+    vector: Vec2 = field(init=False)
+    length: float = field(init=False)
+    unit: Vec2 = field(init=False)
 
-    @property
-    def vector(self):
-        return self.ends[1]-self.ends[0]
+    def __post_init__(self):
+        v = self.ends[1] - self.ends[0]
+        self.vector = v
+        mag = v.magnitude
+        self.length = mag
+        self.unit = v / mag if mag > 1e-12 else Vec2(0.0, 0.0)
 
     def distance(self, p):
-        return abs((p-self.ends[0]).det(self.vector.normalize()))
+        p0 = self.ends[0]
+        u = self.unit
+        return abs((p.x - p0.x) * u.y - (p.y - p0.y) * u.x)
+
+
+class _LineGrid:
+    """2D spatial hash grid accelerating point/box queries on page linework."""
+    __slots__ = ('cell', 'cells')
+
+    def __init__(self, lines, cell=4.0):
+        self.cell = cell
+        cells = defaultdict(list)
+        inv = 1.0 / cell
+        for idx, ln in enumerate(lines):
+            p0, p1 = ln.ends
+            x0, x1 = (p0.x, p1.x) if p0.x <= p1.x else (p1.x, p0.x)
+            y0, y1 = (p0.y, p1.y) if p0.y <= p1.y else (p1.y, p0.y)
+            gx0, gx1 = math.floor(x0 * inv), math.floor(x1 * inv)
+            gy0, gy1 = math.floor(y0 * inv), math.floor(y1 * inv)
+            # Rasterize long diagonal segments along cells they touch rather than
+            # filling an oversized bounding rectangle.
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 16 and ln.length > cell:
+                steps = max(2, int(math.ceil(ln.length / (cell * 0.5))))
+                dx = (p1.x - p0.x) / steps
+                dy = (p1.y - p0.y) / steps
+                visited = set()
+                for s in range(steps + 1):
+                    key = (math.floor((p0.x + dx * s) * inv), math.floor((p0.y + dy * s) * inv))
+                    if key not in visited:
+                        visited.add(key)
+                        cells[key].append((idx, ln))
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        cells[(gx, gy)].append((idx, ln))
+        self.cells = cells
+
+    def query_box(self, x0, y0, x1, y1):
+        inv = 1.0 / self.cell
+        gx0, gx1 = math.floor(x0 * inv), math.floor(x1 * inv)
+        gy0, gy1 = math.floor(y0 * inv), math.floor(y1 * inv)
+        seen = set()
+        out = []
+        cells = self.cells
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for idx, ln in cells.get((gx, gy), ()):
+                    if idx not in seen:
+                        seen.add(idx)
+                        out.append(ln)
+        return out
+
+    def query_point(self, x, y, pad=0.25):
+        return self.query_box(x - pad, y - pad, x + pad, y + pad)
 
 
 @dataclass
@@ -43,6 +104,7 @@ class AngleMark:
     center: Vec2 | None = None
     radius: float = 0.0
     outside_label: bool = False
+    outside_arrows: bool = False
 
 
 def angle_between(a,b):
@@ -56,9 +118,10 @@ def line_intersection(a,b):
     return a.ends[0]+u*((b.ends[0]-a.ends[0]).det(v)/u.det(v))
 
 
-def angle_text(space,page,region,runs):
+def angle_text(space,page,region,runs,boxes=None,ink=None):
     # Reuse the measured text boxes and symbol ownership from linear recognition.
-    _,_,_,boxes,ink=collect_evidence(space,page,region)
+    if boxes is None or ink is None:
+        _,_,_,boxes,ink=collect_evidence(space,page,region)
     entities=[space.doc.entitydb[h] for _,h in boxes]
     recovered=recover_runs(entities,runs,lambda box:ink_in_box(ink,box,.065))
     recovered_handles={e.dxf.handle for _,_,parts,_ in recovered for e in parts}
@@ -66,14 +129,16 @@ def angle_text(space,page,region,runs):
                        for box,h in boxes if h not in recovered_handles)]
     for text,box,parts,markers in rows:
         match=ANGLE.fullmatch(text.strip())
-        if not match:
+        if not match or bool(match['ref'])!=bool(match['ref_end']):
             continue
         raw=match['value'].replace(',','.')
         value=float(raw)
         if not 5<=value<=175:
             continue
         label=Label(text,box,value,len(raw.partition('.')[2]),False,parts)
-        label.markers=markers
+        label.reference=bool(match['ref'])
+        extra_signs=(match['signs'] or '').strip()
+        label.markers=(markers+' '+extra_signs).strip() if extra_signs else markers
         if raw_tol:=match['tolerance']:
             raw_tol=raw_tol.replace(',','.')
             error=float(raw_tol)
@@ -151,7 +216,27 @@ def split_arrows_any(lines):
 
 
 def page_strokes(space,page,region):
+    doc = getattr(space, 'doc', None)
+    cache_key = None
+    if doc is not None:
+        doc_cache = _PAGE_STROKES_CACHE.setdefault(doc, {})
+        cache_key = (len(space), page['page'], round(page['x'], 4), tuple(region) if region else None)
+        cached = doc_cache.get(cache_key)
+        if cached is not None:
+            return cached
     arrows,lines,curves=[],[],[]
+    arrow_buckets=defaultdict(list)
+    def _add_arrow(arr, entity=None):
+        bx,by=round(arr.tip.x/ALIGN),round(arr.tip.y/ALIGN)
+        for dx in (-1,0,1):
+            for dy in (-1,0,1):
+                for a in arrow_buckets.get((bx+dx,by+dy),()):
+                    if a.tip.distance(arr.tip)<ALIGN and a.direction.dot(arr.direction)>.98:
+                        if entity is not None:
+                            a.entities.append(entity)
+                        return
+        arrows.append(arr)
+        arrow_buckets[(bx,by)].append(arr)
     l,b,r,t=region or (0,0,page['widthMm'],page['heightMm'])
     l+=page['x']
     r+=page['x']
@@ -186,16 +271,13 @@ def page_strokes(space,page,region):
             if len(points)==4 and points[0].distance(points[-1])<.003:
                 points=points[:-1]
             if hit:=arrow_from([entity],points,orthogonal=False):
-                arr = hit[1]
-                existing = next((a for a in arrows if a.tip.distance(arr.tip)<ALIGN and a.direction.dot(arr.direction)>.98), None)
-                if existing is not None:
-                    existing.entities.append(entity)
-                else:
-                    arrows.append(arr)
+                _add_arrow(hit[1], entity)
     for arr in split_arrows_any(lines):
-        if not any(a.tip.distance(arr.tip)<ALIGN and a.direction.dot(arr.direction)>.98 for a in arrows):
-            arrows.append(arr)
-    return arrows,lines,curves
+        _add_arrow(arr)
+    result=(arrows,lines,curves)
+    if doc is not None and cache_key is not None:
+        _PAGE_STROKES_CACHE[doc][cache_key] = result
+    return result
 
 
 def _stroked_angle_labels(page,arrows,lines,curves,ink,excluded):
@@ -221,7 +303,7 @@ def _stroked_angle_labels(page,arrows,lines,curves,ink,excluded):
             uy=((ax*ax+ay*ay)*(cx-bx)+(bx*bx+by*by)*(ax-cx)+(cx*cx+cy*cy)*(bx-ax))/d
             c=Vec2(ux,uy)
             r=c.distance(p0)
-        if not 3.0<=r<=350.0:
+        if not 2.0<=r<=650.0:
             continue
         if any(a.tip.distance(pts[0])<=max(.55,a.length+.35) or a.tip.distance(pts[-1])<=max(.55,a.length+.35) for a in arrows):
             thin_arcs.append((ent,pts,c,r))
@@ -267,12 +349,17 @@ def _stroked_angle_labels(page,arrows,lines,curves,ink,excluded):
         asz=sorted(a.length for a in arrows)[len(arrows)//2]
     found=[]
     seen_sets=set()
+    seen_crops=set()
     for box in crops:
+        ckey=(round(box[0]/1.5),round(box[1]/1.5),round(box[2]/1.5),round(box[3]/1.5))
+        if ckey in seen_crops:
+            continue
+        seen_crops.add(ckey)
         glyphs=[e for e in ink_in_box(ink,box,.08) if e.dxf.handle not in excluded]
         if not glyphs:
             continue
         for turn in (0,90,-90):
-            for values,ents in stroke_numbers(glyphs,asz,turn,allow_degree=True,allow_limit_words=False):
+            for values,ents in stroke_numbers(glyphs,asz,turn,allow_degree=True,allow_limit_words=False,require_degree=True):
                 hkey=frozenset(e.dxf.handle for e in ents)
                 if hkey in seen_sets:
                     continue
@@ -310,7 +397,7 @@ def _stroked_angle_labels(page,arrows,lines,curves,ink,excluded):
     return found
 
 
-def nearby_rays(label,arrows,lines,excluded=()):
+def nearby_rays(label,arrows,lines,excluded=(),line_grid=None):
     """Find a witness through each arrow tip, running normal to the arrow."""
     pairings=[]
     for arrow in arrows:
@@ -318,16 +405,19 @@ def nearby_rays(label,arrows,lines,excluded=()):
         if distance<1.2*arrow.length or distance>175:
             continue
         hits=[]
-        for line in lines:
+        candidates=line_grid.query_point(arrow.tip.x,arrow.tip.y,.25) if line_grid is not None else lines
+        ad=arrow.direction
+        for line in candidates:
             if line.entity.dxf.handle in excluded:
                 continue
-            u=line.vector.normalize()
-            if abs(u.dot(arrow.direction))>.18 or line.distance(arrow.tip)>.08:
+            u=line.unit
+            if abs(u.x*ad.x+u.y*ad.y)>.18 or line.distance(arrow.tip)>.08:
                 continue
-            span=(arrow.tip-line.ends[0]).dot(u)
-            if not -.12<=span<=line.vector.magnitude+.12:
+            p0=line.ends[0]
+            span=(arrow.tip.x-p0.x)*u.x+(arrow.tip.y-p0.y)*u.y
+            if not -.12<=span<=line.length+.12:
                 continue
-            hits.append((line.entity.dxf.get('lineweight',-1),line.vector.magnitude,line))
+            hits.append((line.entity.dxf.get('lineweight',-1),line.length,line))
         if hits:
             # Prefer a thin extension ray over an overlapping heavy contour line.
             hits.sort(key=lambda item:(item[0] if item[0]>=0 else 999, item[1]))
@@ -342,11 +432,12 @@ def _point_on_curve(point, points, tol=.45):
     return min(point.distance(p) for p in points) <= tol
 
 
-def matching_arcs(center,radius,tips,curves,bisector=None,half_angle=None,label_center=None,tip_tol=.55):
-    """Find sector arcs (continuous or split) plus any arc extension leading to an outside label."""
+def matching_arcs(center,radius,tips,curves,bisector=None,half_angle=None,label_center=None,tip_tol=.55,
+                  outside_arrows=False,arrow_dirs=None):
+    """Find sector arcs (continuous, split, or outside-arrow) plus any arc extension leading to an outside label."""
     on_circle=[]
     for entity,points in curves:
-        if points[0].distance(points[-1])<=1.2:
+        if points[0].distance(points[-1])<=.35:
             continue
         check=points[::max(1,len(points)//12)]+points[-1:]
         errors=[abs(center.distance(p)-radius) for p in check]
@@ -358,6 +449,26 @@ def matching_arcs(center,radius,tips,curves,bisector=None,half_angle=None,label_
             on_circle.append((entity,points,in_sector))
     picked=[]
     extensions=[]
+    if outside_arrows and arrow_dirs is not None:
+        for tip,adir in zip(tips,arrow_dirs):
+            out_hits=[]
+            for entity,points,in_sector in on_circle:
+                if in_sector:
+                    continue
+                at_end=min(points[0].distance(tip),points[-1].distance(tip))<=tip_tol
+                on_body=_point_on_curve(tip,points,.35)
+                if not (at_end or on_body):
+                    continue
+                far=points[-1] if points[0].distance(tip)<points[-1].distance(tip) else points[0]
+                vec=far-tip
+                if vec.magnitude>.35 and vec.normalize().dot(adir)>=.45:
+                    out_hits.append((entity,points))
+            if len(out_hits)!=1:
+                return [],[]
+            picked.append(out_hits[0][0])
+        if len({e.dxf.handle for e in picked})!=len(tips):
+            return [],[]
+        return list(dict.fromkeys(picked)), list(dict.fromkeys(picked))
     for tip in tips:
         inside=[]
         outside=[]
@@ -379,19 +490,30 @@ def matching_arcs(center,radius,tips,curves,bisector=None,half_angle=None,label_
     return list(dict.fromkeys(picked)), list(dict.fromkeys(extensions))
 
 
-def material_flank(ray,tip,center,lines,excluded):
+def material_flank(ray,tip,center,lines,excluded,line_grid=None):
     endpoint=min(ray.ends,key=center.distance)
     inside=(center-tip).normalize()
     ray_lw=ray.entity.dxf.get('lineweight',-1)
     hits=[]
     gap_hits=[]
-    for line in lines:
+    if line_grid is not None:
+        far=endpoint+inside*4.6
+        x0,x1=min(endpoint.x,far.x)-.3,max(endpoint.x,far.x)+.3
+        y0,y1=min(endpoint.y,far.y)-.3,max(endpoint.y,far.y)+.3
+        candidates=line_grid.query_box(x0,y0,x1,y1)
+    else:
+        candidates=lines
+    for line in candidates:
         if line.entity.dxf.handle in excluded or line.entity is ray.entity:
+            continue
+        if line.length<.30:
+            continue
+        if abs(line.unit.x*inside.x+line.unit.y*inside.y)<.990:
             continue
         start,end=sorted(line.ends,key=endpoint.distance)
         if ray.distance(end)>.12 or ray.distance(start)>.12:
             continue
-        if (end-start).normalize().dot(inside)<.990 or end.distance(start)<.30:
+        if (end-start).normalize().dot(inside)<.990:
             continue
         lw=line.entity.dxf.get('lineweight',-1)
         if start.distance(endpoint)<=.075:
@@ -423,7 +545,7 @@ def material_flank(ray,tip,center,lines,excluded):
     return (best[0], False) if len(best)==1 else (None, False)
 
 
-def associate(label,pairings,lines,curves,excluded,ink=None,polar_candidates=None):
+def associate(label,pairings,lines,curves,excluded,ink=None,polar_candidates=None,line_grid=None):
     by_flanks={}
     polar_by_rays={}
     span=max(label.box[2]-label.box[0],label.box[3]-label.box[1])
@@ -448,9 +570,21 @@ def associate(label,pairings,lines,curves,excluded,ink=None,polar_candidates=Non
             bisector=(r.normalize()+s.normalize()).normalize()
             base=center+bisector*radius
             inside_label=base.distance(label.center)<=max(2.6,.39*span)
+            tip_tol=max(.55,max(first.length,second.length)+.35)
             arcs,ext_arcs=matching_arcs(center,radius,(first.tip,second.tip),curves,
-                                        bisector,actual_angle/2,label.center,
-                                        tip_tol=max(.55,max(first.length,second.length)+.35))
+                                        bisector,actual_angle/2,label.center,tip_tol=tip_tol)
+            outside_arrows=False
+            if not arcs:
+                ur,us=r.normalize(),s.normalize()
+                tr_in=bisector-ur*ur.dot(bisector)
+                ts_in=bisector-us*us.dot(bisector)
+                if (tr_in.magnitude>1e-6 and ts_in.magnitude>1e-6
+                        and first.direction.dot(tr_in.normalize())<-.65
+                        and second.direction.dot(ts_in.normalize())<-.65):
+                    arcs,ext_arcs=matching_arcs(center,radius,(first.tip,second.tip),curves,
+                                                bisector,actual_angle/2,label.center,tip_tol=tip_tol,
+                                                outside_arrows=True,arrow_dirs=(first.direction,second.direction))
+                    outside_arrows=bool(arcs)
             if not arcs:
                 continue
             outside_label=False
@@ -487,8 +621,8 @@ def associate(label,pairings,lines,curves,excluded,ink=None,polar_candidates=Non
                         continue
             a0_strokes=arrow_strokes(first,ink) if ink is not None else first.entities
             a1_strokes=arrow_strokes(second,ink) if ink is not None else second.entities
-            fl0,self0=material_flank(a,first.tip,center,lines,excluded)
-            fl1,self1=material_flank(b,second.tip,center,lines,excluded)
+            fl0,self0=material_flank(a,first.tip,center,lines,excluded,line_grid)
+            fl1,self1=material_flank(b,second.tip,center,lines,excluded,line_grid)
             same_flank=(fl0 is not None and fl1 is not None and fl0.entity is fl1.entity
                         and abs(fl0.vector.normalize().dot(fl1.vector.normalize()))>.995)
             if not (fl0 and fl1) or same_flank:
@@ -504,7 +638,7 @@ def associate(label,pairings,lines,curves,excluded,ink=None,polar_candidates=Non
                         p_score=(0 if inside_label else 1, abs(label.center.distance(center)-radius),
                                  min(label.center.distance(first.tip),label.center.distance(second.tip)))
                         p_item=((a,b),base,(a,b),p_strokes,(first.length+second.length)/2,
-                                (first.vertices,second.vertices),center,radius,outside_label)
+                                (first.vertices,second.vertices),center,radius,outside_label,outside_arrows)
                         if p_key not in polar_by_rays or p_score<polar_by_rays[p_key][0]:
                             polar_by_rays[p_key]=(p_score,p_item)
                 continue
@@ -521,7 +655,7 @@ def associate(label,pairings,lines,curves,excluded,ink=None,polar_candidates=Non
             score=(0 if inside_label else 1, abs(label.center.distance(center)-radius),
                    min(label.center.distance(first.tip),label.center.distance(second.tip)))
             item=((a,b),base,(fl0,fl1),strokes,(first.length+second.length)/2,
-                  (first.vertices,second.vertices),center,radius,outside_label)
+                  (first.vertices,second.vertices),center,radius,outside_label,outside_arrows)
             if key not in by_flanks or score<by_flanks[key][0]:
                 by_flanks[key]=(score,item)
     if len(by_flanks)==1:
@@ -540,27 +674,36 @@ def discover_angles(space,pages,options,excluded,review,polar_out=None):
         if options.get('page') and options['page']!=number:
             continue
         region=options.get('region')
-        _,_,_,_,ink=collect_evidence(space,page,region)
-        labels=list(angle_text(space,page,region,text.get(number,())))
+        _,_,_,boxes,ink=collect_evidence(space,page,region)
+        labels=list(angle_text(space,page,region,text.get(number,()),boxes=boxes,ink=ink))
         arrows,lines,curves=page_strokes(space,page,region)
-        if not labels:
-            labels=_stroked_angle_labels(page,arrows,lines,curves,ink,excluded)
+        stroked_labels=_stroked_angle_labels(page,arrows,lines,curves,ink,excluded)
+        if stroked_labels:
+            for sl in stroked_labels:
+                if not any(abs(existing.value-sl.value)<1e-6 and existing.center.distance(sl.center)<6.0 for existing in labels):
+                    labels.append(sl)
         if not labels:
             continue
         linework[number]=lines
+        line_grid=_LineGrid(lines)
         for label in labels:
             x=page['x']
             l,b,r,t=label.box
-            row=dict(page=number,kind='angle',pointMm=[label.center.x-x,label.center.y],sourceText=label.text,
-                     labelBoxMm=[l-x,b,r-x,t],status='pending',reason='unmatchedAngularGeometry')
+            row=dict(page=number,kind='reference' if label.reference else 'angle',
+                     pointMm=[label.center.x-x,label.center.y],sourceText=label.text,
+                     labelBoxMm=[l-x,b,r-x,t],
+                     status='reference' if label.reference else 'pending',
+                     reason='referenceOnly' if label.reference else 'unmatchedAngularGeometry')
             review.append(row)
             polar_hits=[] if polar_out is not None else None
-            if hit:=associate(label,nearby_rays(label,arrows,lines,excluded),lines,curves,excluded,ink,polar_hits):
-                rays,base,flanks,strokes,size,src_arrows,center,radius,outside_label=hit
+            if hit:=associate(label,nearby_rays(label,arrows,lines,excluded,line_grid),lines,curves,excluded,ink,polar_hits,line_grid):
+                rays,base,flanks,strokes,size,src_arrows,center,radius,outside_label,outside_arrows=hit
                 found.append(AngleMark(number,label,rays,base,flanks,strokes,size,src_arrows,row,
-                                       center=center,radius=radius,outside_label=outside_label))
+                                       center=center,radius=radius,outside_label=outside_label,
+                                       outside_arrows=outside_arrows))
             elif polar_hits:
-                rays,base,flanks,strokes,size,src_arrows,center,radius,outside_label=polar_hits[0]
+                rays,base,flanks,strokes,size,src_arrows,center,radius,outside_label,outside_arrows=polar_hits[0]
                 polar_out.append(AngleMark(number,label,rays,base,flanks,strokes,size,src_arrows,row,
-                                           center=center,radius=radius,outside_label=outside_label))
+                                           center=center,radius=radius,outside_label=outside_label,
+                                           outside_arrows=outside_arrows))
     return found,linework

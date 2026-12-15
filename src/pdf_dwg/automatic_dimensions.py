@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import math
 import re
 from statistics import median
+import weakref
 
 from ezdxf import bbox
 from ezdxf.math import Vec2
@@ -175,89 +176,132 @@ def arrow_from(entities, points, orthogonal=True):
     return axis, Arrow(tip, direction, length, entities, (tip,a,b))
 
 
+_EVIDENCE_CACHE = weakref.WeakKeyDictionary()
+
+
+def _fast_curved_box(entity, kind):
+    if kind == 'CIRCLE':
+        c = entity.dxf.center
+        r = float(entity.dxf.radius)
+        return (c.x - r, c.y - r, c.x + r, c.y + r)
+    if kind == 'LWPOLYLINE' and not entity.has_arc:
+        pts = list(entity.get_points('xy'))
+        if not pts:
+            return None
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (min(xs), min(ys), max(xs), max(ys))
+    bounds = bbox.extents([entity], fast=True)
+    if not bounds.has_data:
+        return None
+    return (bounds.extmin.x, bounds.extmin.y, bounds.extmax.x, bounds.extmax.y)
+
+
 def collect_evidence(space, page, region, text_runs=(), layers=None):
-    left = page['x'] + (region[0] if region else 0)
-    bottom = region[1] if region else 0
-    right = page['x'] + (region[2] if region else page['widthMm'])
-    top = region[3] if region else page['heightMm']
-    arrows, lines = [defaultdict(list) for _ in range(2)], [defaultdict(list) for _ in range(2)]
-    labels, text_boxes, wings, text_entities = [], [], [], []
-    ink=defaultdict(list)
+    doc = getattr(space, 'doc', None)
+    cache_key = None
+    base = None
+    if doc is not None:
+        doc_cache = _EVIDENCE_CACHE.setdefault(doc, {})
+        cache_key = (
+            len(space),
+            page.get('page'),
+            round(page.get('x', 0.0), 4),
+            tuple(region) if region else None,
+            tuple(sorted(layers)) if layers is not None else None,
+        )
+        base = doc_cache.get(cache_key)
+    if base is None:
+        left = page['x'] + (region[0] if region else 0)
+        bottom = region[1] if region else 0
+        right = page['x'] + (region[2] if region else page['widthMm'])
+        top = region[3] if region else page['heightMm']
+        arrows, lines = [defaultdict(list) for _ in range(2)], [defaultdict(list) for _ in range(2)]
+        raw_labels, raw_text_boxes, wings, text_entities = [], [], [], []
+        ink=defaultdict(list)
 
-    def in_area(x, y):
-        return left-.01 <= x <= right+.01 and bottom-.01 <= y <= top+.01
+        def in_area(x, y):
+            return left-.01 <= x <= right+.01 and bottom-.01 <= y <= top+.01
 
-    def index_ink(box,entity):
-        l,b,r,t=box
-        if .01<=max(r-l,t-b)<=8 and in_area(l,b) and in_area(r,t):
-            ink[math.floor((l+r)/6),math.floor((b+t)/6)].append((box,entity))
+        def index_ink(box,entity):
+            l,b,r,t=box
+            if .01<=max(r-l,t-b)<=8 and in_area(l,b) and in_area(r,t):
+                ink[math.floor((l+r)/6),math.floor((b+t)/6)].append((box,entity))
 
-    def is_white_mask(entity):
-        tc = entity.dxf.get('true_color', None)
-        if tc is not None:
-            return ((tc >> 16) & 255) >= 250 and ((tc >> 8) & 255) >= 250 and (tc & 255) >= 250
-        return False
+        def is_white_mask(entity):
+            tc = entity.dxf.get('true_color', None)
+            if tc is not None:
+                return ((tc >> 16) & 255) >= 250 and ((tc >> 8) & 255) >= 250 and (tc & 255) >= 250
+            return False
 
-    for entity in space.query('LINE LWPOLYLINE SOLID TEXT MTEXT ARC CIRCLE ELLIPSE SPLINE'):
-        layer = entity.dxf.layer
-        if not (layer in layers if layers is not None else layer.startswith(('PDF_', 'PDF'+str(page['page'])+'_'))):
-            continue
-        if is_white_mask(entity):
-            continue
-        kind = entity.dxftype()
-        if kind in ('TEXT', 'MTEXT'):
-            bounds = bbox.extents([entity])
-            if bounds.has_data and in_area(*Vec2(bounds.extmin)) and in_area(*Vec2(bounds.extmax)):
-                box = (*Vec2(bounds.extmin), *Vec2(bounds.extmax))
-                text_boxes.append((box, entity.dxf.handle))
-                text_entities.append(entity)
-                text = entity.plain_text().strip()
-                if label := parse_label(text, box, [entity]):
-                    labels.append(label)
-            continue
-        if kind in ('ARC','CIRCLE','ELLIPSE','SPLINE') or (kind=='LWPOLYLINE' and (len(entity)>4 or entity.has_arc)):
-            bounds=bbox.extents([entity],fast=True)
-            if bounds.has_data:
-                index_ink((*Vec2(bounds.extmin),*Vec2(bounds.extmax)),entity)
-            continue
-        if kind == 'SOLID':
-            points = list(dict.fromkeys(Vec2(p) for p in entity.vertices()))
-        else:
-            trace = read_stroke(entity)
-            if trace is None:
+        prefix_layers = ('PDF_', 'PDF'+str(page.get('page', 1))+'_')
+        for entity in space.query('LINE LWPOLYLINE SOLID TEXT MTEXT ARC CIRCLE ELLIPSE SPLINE'):
+            layer = entity.dxf.layer
+            if not (layer in layers if layers is not None else layer.startswith(prefix_layers)):
                 continue
-            points = trace.points
-            if len(points)==4 and points[0].distance(points[-1])<.003:
-                points = points[:-1]
-        if not points or not all(in_area(*point) for point in points):
-            continue
-        xs,ys=zip(*points)
-        index_ink((min(xs),min(ys),max(xs),max(ys)),entity)
-        if tip := arrow_from([entity], points):
-            axis, arrow = tip
-            bucket = round(arrow.tip[1-axis]/ALIGN)
-            existing = next((a for a in near(arrows[axis], arrow.tip[1-axis])
-                             if a.tip.distance(arrow.tip) < ALIGN and a.direction.dot(arrow.direction) > .98), None)
-            if existing is not None:
-                existing.entities.append(entity)
+            if is_white_mask(entity):
+                continue
+            kind = entity.dxftype()
+            if kind in ('TEXT', 'MTEXT'):
+                bounds = bbox.extents([entity])
+                if bounds.has_data and in_area(bounds.extmin.x, bounds.extmin.y) and in_area(bounds.extmax.x, bounds.extmax.y):
+                    box = (bounds.extmin.x, bounds.extmin.y, bounds.extmax.x, bounds.extmax.y)
+                    raw_text_boxes.append((box, entity.dxf.handle))
+                    text_entities.append(entity)
+                    text = entity.plain_text().strip()
+                    if label := parse_label(text, box, [entity]):
+                        raw_labels.append(label)
+                continue
+            if kind in ('ARC','CIRCLE','ELLIPSE','SPLINE') or (kind=='LWPOLYLINE' and (len(entity)>4 or entity.has_arc)):
+                box = _fast_curved_box(entity, kind)
+                if box is not None:
+                    index_ink(box,entity)
+                continue
+            if kind == 'SOLID':
+                points = list(dict.fromkeys(Vec2(p) for p in entity.vertices()))
             else:
+                trace = read_stroke(entity)
+                if trace is None:
+                    continue
+                points = trace.points
+                if len(points)==4 and points[0].distance(points[-1])<.003:
+                    points = points[:-1]
+            if not points or not all(in_area(point.x, point.y) for point in points):
+                continue
+            xs = [p.x for p in points]
+            ys = [p.y for p in points]
+            index_ink((min(xs),min(ys),max(xs),max(ys)),entity)
+            if tip := arrow_from([entity], points):
+                axis, arrow = tip
+                bucket = round(arrow.tip[1-axis]/ALIGN)
+                existing = next((a for a in near(arrows[axis], arrow.tip[1-axis])
+                                 if a.tip.distance(arrow.tip) < ALIGN and a.direction.dot(arrow.direction) > .98), None)
+                if existing is not None:
+                    existing.entities.append(entity)
+                else:
+                    arrows[axis][bucket].append(arrow)
+            if len(points) != 2:
+                continue
+            a, b = points
+            axis = int(abs(b.y-a.y)>abs(b.x-a.x))
+            if .22 <= a.distance(b) <= 5.2 and .026 <= abs(b[1-axis]-a[1-axis]) <= 1.85:
+                wings.append((a,b,entity))
+            if abs(b[1-axis]-a[1-axis])>.018 or abs(b[axis]-a[axis])<.10:
+                continue
+            height = (a[1-axis]+b[1-axis])/2
+            lo, hi = sorted((a[axis], b[axis]))
+            lines[axis][round(height/ALIGN)].append(Stroke(lo, hi, height, entity))
+        for axis,arrow in split_arrows(wings,lines):
+            bucket=round(arrow.tip[1-axis]/ALIGN)
+            if not any(a.tip.distance(arrow.tip)<ALIGN and a.direction.dot(arrow.direction)>.98
+                       for a in near(arrows[axis],arrow.tip[1-axis])):
                 arrows[axis][bucket].append(arrow)
-        if len(points) != 2:
-            continue
-        a, b = points
-        axis = int(abs(b.y-a.y)>abs(b.x-a.x))
-        if .22 <= a.distance(b) <= 5.2 and .026 <= abs(b[1-axis]-a[1-axis]) <= 1.85:
-            wings.append((a,b,entity))
-        if abs(b[1-axis]-a[1-axis])>.018 or abs(b[axis]-a[axis])<.10:
-            continue
-        height = (a[1-axis]+b[1-axis])/2
-        lo, hi = sorted((a[axis], b[axis]))
-        lines[axis][round(height/ALIGN)].append(Stroke(lo, hi, height, entity))
-    for axis,arrow in split_arrows(wings,lines):
-        bucket=round(arrow.tip[1-axis]/ALIGN)
-        if not any(a.tip.distance(arrow.tip)<ALIGN and a.direction.dot(arrow.direction)>.98
-                   for a in near(arrows[axis],arrow.tip[1-axis])):
-            arrows[axis][bucket].append(arrow)
+        base = (arrows, lines, raw_labels, raw_text_boxes, text_entities, ink)
+        if doc is not None and cache_key is not None:
+            _EVIDENCE_CACHE[doc][cache_key] = base
+    arrows, lines, raw_labels, raw_text_boxes, text_entities, ink = base
+    labels = list(raw_labels)
+    text_boxes = list(raw_text_boxes)
     if text_runs:
         recovered={}
         improved_boxes={}
@@ -628,10 +672,14 @@ def outlined_crops(mark,gap,extensions,text_boxes):
             yield (l-.9*size,b,r+.7*size,t),False
     lo,hi=mark.ends
     middle=(lo+hi)/2
-    half=min((hi-lo)/2,max(1.25,5.5*size),8)
+    half=min((hi-lo)/2,max(1.25,6.5*size),11.0)
     bands=[(middle-half,middle+half)]
     if gap and gap[1]-gap[0]>=.55:
-        bands[0]=(gap[0]+.025,gap[1]-.025)
+        gap_band=(gap[0]+.025,gap[1]-.025)
+        if gap[1]-gap[0]>=6.0*size:
+            bands[0]=gap_band
+        else:
+            bands.insert(0,gap_band)
     bands.extend((line.lo+.03,line.hi-.03) for line in extensions if .65<=line.hi-line.lo<=16)
     reach=min(5,max(1.25,3.6*size))
     candidates=[]
@@ -696,23 +744,30 @@ def vector_alternatives(mark,box,ink,turn):
     readings=[]
     for i,(box,labels) in enumerate(rows):
         readings.extend(labels)
-        if turn:
-            continue
-        for _,lower in rows[i+1:]:
-            for lower_cost,lo in labels:
-                for upper_cost,hi in lower:
-                    # On stacked diameters (e.g. Ø 44.983 / 44.958), the Ø symbol
-                    # widens the upper box to the left while both rows align on the right.
-                    aligned = (abs(hi.center.x-lo.center.x)<=.55 or
-                               (hi.diameter and not lo.diameter
-                                and abs(hi.box[2]-lo.box[2])<=1.2 and hi.box[0]<lo.box[0]))
+        for _,other_labels in rows[i+1:]:
+            for cost_a,la in labels:
+                for cost_b,lb in other_labels:
+                    if turn:
+                        # On 90-deg rotated vertical stacked limits, rows share vertical alignment
+                        # and stack along X (leftmost = upper limit, rightmost = lower limit).
+                        hi,lo=(la,lb) if la.center.x<=lb.center.x else (lb,la)
+                        aligned = (abs(hi.center.y-lo.center.y)<=.65 or
+                                   (hi.diameter and not lo.diameter
+                                    and abs(hi.box[3]-lo.box[3])<=1.2 and hi.box[1]<lo.box[1]))
+                    else:
+                        hi,lo=(la,lb) if la.center.y>=lb.center.y else (lb,la)
+                        # On stacked diameters (e.g. Ø 44.983 / 44.958), the Ø symbol
+                        # widens the upper box to the left while both rows align on the right.
+                        aligned = (abs(hi.center.x-lo.center.x)<=.55 or
+                                   (hi.diameter and not lo.diameter
+                                    and abs(hi.box[2]-lo.box[2])<=1.2 and hi.box[0]<lo.box[0]))
                     if not aligned:
                         continue
                     merged=limit_label(hi,lo,(min(hi.box[0],lo.box[0]),min(hi.box[1],lo.box[1]),
                                               max(hi.box[2],lo.box[2]),max(hi.box[3],lo.box[3])),
                                        hi.entities+lo.entities)
                     if merged:
-                        readings.append(((lower_cost+upper_cost)/2,merged))
+                        readings.append(((cost_a+cost_b)/2,merged))
     for cost,label in readings:
         label.vertical_text=bool(turn)
         yield cost,label
@@ -722,8 +777,28 @@ def _key(label):
     return label.value,label.diameter,label.limits,label.deviation,label.reference,label.limit_word.upper().rstrip('.')
 
 
-def _corroborated_scales(candidates, vectors):
+_STANDARD_SCALES = (0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 8.0, 10.0, 20.0)
+
+
+def _snap_exact_scale(scale, witness_ratios, printed_scales=()):
+    """Snap a statistically corroborated scale to an exact printed/standard ratio when witnesses confirm it."""
+    candidates = tuple(dict.fromkeys((*printed_scales, *_STANDARD_SCALES)))
+    for exact in candidates:
+        if exact <= 0:
+            continue
+        if abs(scale - exact) <= 0.0015 * exact:
+            rel_errs = [abs(r - exact) / exact for r in witness_ratios]
+            if rel_errs and median(rel_errs) <= 0.0005:
+                return float(exact)
+    return scale
+
+
+def _corroborated_scales(candidates, vectors, pages=()):
     by_page=defaultdict(list)
+    printed_by_page = {
+        p['page']: tuple(n['scale'] for n in p.get('scaleNotes', ()) if n.get('scale'))
+        for p in pages
+    }
     for idx,options in vectors.items():
         mark=candidates[idx][0]
         span=mark.ends[1]-mark.ends[0]
@@ -755,6 +830,7 @@ def _corroborated_scales(candidates, vectors):
             if len(distinct)>=3:
                 selected=list(witnesses.values())
                 scale=sum(item[4] for item in selected)/sum(item[2] for item in selected)
+                scale=_snap_exact_scale(scale, [item[0] for item in selected], printed_by_page.get(page, ()))
                 loss=sum(item[3]+abs(item[0]-scale)/scale for item in selected)/len(selected)
                 samples.append((-len(distinct),loss,scale))
         merged=[]
@@ -785,7 +861,7 @@ def outline_readouts(pages, candidates, stats):
                         by_label[key]=(rank,label,primary)
         if by_label:
             vectors[idx]=list(by_label.values())
-    scales=_corroborated_scales(candidates,vectors)
+    scales=_corroborated_scales(candidates,vectors,pages)
     # Also include printed/recovered scaleNotes (e.g. 4:1, 2:1) plus full-scale 1.0
     # when corroborated or printed on the sheet so pages with detail views resolve cleanly.
     for page in pages:
@@ -883,22 +959,40 @@ def outline_readouts(pages, candidates, stats):
         claimed_vec_handles.update(win_handles)
         yield mark
     requests=[row for row in requests if row[0] not in accepted]
-    found=defaultdict(list)
-    for start in range(0,len(requests),80):
-        chunk=requests[start:start+80]
-        recognized=read_outlined_labels(pages,[(candidates[idx][0].page,box,turn) for idx,box,_,turn in chunk])
+    # Deduplicate identical OCR crops across candidates before invoking WinRT OCR.
+    unique_crops=[]
+    crop_to_uid={}
+    req_uids=[]
+    for idx,box,primary,turn in requests:
+        page_no=candidates[idx][0].page
+        ckey=(page_no,round(box[0],2),round(box[1],2),round(box[2],2),round(box[3],2),turn)
+        uid=crop_to_uid.get(ckey)
+        if uid is None:
+            uid=len(unique_crops)
+            crop_to_uid[ckey]=uid
+            unique_crops.append((page_no,box,turn))
+        req_uids.append((uid,idx,box,primary,turn))
+    ocr_results={}
+    for start in range(0,len(unique_crops),240):
+        chunk=unique_crops[start:start+240]
+        recognized=read_outlined_labels(pages,chunk)
         for key,result in recognized.items():
-            idx,box,primary,turn=chunk[key]
-            mark,_,ink,_,_=candidates[idx]
-            if label:=label_from_outline(mark,box,result,ink,turn):
-                if any(e.dxf.handle in claimed_vec_handles for e in label.entities):
+            ocr_results[start+key]=result
+    found=defaultdict(list)
+    for uid,idx,box,primary,turn in req_uids:
+        result=ocr_results.get(uid)
+        if result is None:
+            continue
+        mark,_,ink,_,_=candidates[idx]
+        if label:=label_from_outline(mark,box,result,ink,turn):
+            if any(e.dxf.handle in claimed_vec_handles for e in label.entities):
+                continue
+            page_scales=scales.get(mark.page)
+            if page_scales:
+                sp=mark.ends[1]-mark.ends[0]
+                if not any(abs(sp-label.value*sc)<=max(.25,.15*sp) for sc in page_scales):
                     continue
-                page_scales=scales.get(mark.page)
-                if page_scales:
-                    sp=mark.ends[1]-mark.ends[0]
-                    if not any(abs(sp-label.value*sc)<=max(.25,.15*sp) for sc in page_scales):
-                        continue
-                found[idx].append((label,primary))
+            found[idx].append((label,primary))
     for idx,options in found.items():
         mark,_,_,extra,outside=candidates[idx]
         # A dimension line break is stronger position evidence than text in
@@ -1531,6 +1625,18 @@ def bind_automatic_dimensions(builder, pages, marks, coverage, mutations, stats,
             if not affected:
                 pending_dimension(mark,stats,'unchangedReadout')
                 continue
+            if 'Tol_State' in builder.env:
+                inverted=False
+                for ts in (0.0,1.0):
+                    env_ts={**builder.env,'Tol_State':ts}
+                    for vrow in builder.vars_list:
+                        if vrow.get('expr'):
+                            env_ts[vrow['name']]=eval_expr(vrow['expr'],env_ts)
+                    if eval_expr(expr,env_ts)<=1e-3:
+                        inverted=True
+                        break
+                if inverted:
+                    continue
             direct=None
         elif centers:
             result=locations.bind(mark,centers,scale,name,mutations)
@@ -1607,7 +1713,8 @@ def bind_automatic_dimensions(builder, pages, marks, coverage, mutations, stats,
                         if not values:
                             break
                         driven,weight=max(values,key=lambda x:abs(x[1]))
-                        changes[driven]=f'(({center:.12g})+({sign*scale/2:.12g})*{name}-({without_control(coordinate,driven)}))/{weight:.12g}'
+                        target_coord=f'({center:.12g})+({sign*scale/2:.12g})*{name}'
+                        changes[driven]=solve_affine_control(coordinate,builder,driven,target_coord,weight)
                         dia_eligible.remove(driven)
                     if len(changes)!=2:
                         changes={}
@@ -1619,7 +1726,7 @@ def bind_automatic_dimensions(builder, pages, marks, coverage, mutations, stats,
                     # common manufacturing datum.
                     b_expanded=expand_driven_controls(str(b[1][axis]),builder,expandable)
                     preferred=[(key,by_name[key]) for key,_ in affine_controls(b_expanded,builder,eligible)
-                               if key in by_name and abs(by_name[key])>=.4/max(scale,1)]
+                               if key in by_name and abs(by_name[key])>=.90/max(scale,1)]
                     if preferred or values:
                         driven,weight=max(preferred or values,key=lambda pair:abs(pair[1]))
                         changes[driven]=solve_affine_control(expanded,builder,driven,name,weight)
@@ -1653,7 +1760,8 @@ def bind_automatic_dimensions(builder, pages, marks, coverage, mutations, stats,
                     if not values:
                         break
                     driven,weight=max(values,key=lambda x:abs(x[1]))
-                    changes[driven]=f'(({center:.12g})+({sign*scale/2:.12g})*{name}-({without_control(coordinate,driven)}))/{weight:.12g}'
+                    target_coord=f'({center:.12g})+({sign*scale/2:.12g})*{name}'
+                    changes[driven]=solve_affine_control(coordinate,builder,driven,target_coord,weight)
                     dia_eligible.remove(driven)
                 if len(changes)!=2:
                     changes={}
@@ -1668,7 +1776,7 @@ def bind_automatic_dimensions(builder, pages, marks, coverage, mutations, stats,
                     by_name=dict(coefficients)
                     b_expanded=expand_driven_controls(str(b[1][axis]),builder,expandable)
                     preferred=[(key,by_name[key]) for key,_ in affine_controls(b_expanded,builder,eligible)
-                               if key in by_name and abs(by_name[key])>=.4/max(scale,1)]
+                               if key in by_name and abs(by_name[key])>=.90/max(scale,1)]
                     driven,weight=max(preferred or coefficients,key=lambda pair:abs(pair[1]))
                     changes={driven:solve_affine_control(expanded,builder,driven,name,weight)}
             if changes:

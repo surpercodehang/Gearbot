@@ -171,8 +171,15 @@ def _stroked_radius_labels(page, arrows, thin_lines, contour_arcs, ink, reserved
         sweep = _arc_sweep_deg(arc_pts, center)
         if not (15.0 <= sweep <= 165.0):
             continue
+        ax0 = min(p.x for p in arc_pts) - 0.5
+        ax1 = max(p.x for p in arc_pts) + 0.5
+        ay0 = min(p.y for p in arc_pts) - 0.5
+        ay1 = max(p.y for p in arc_pts) + 0.5
         for arrow in arrows:
-            if _dist_point_to_polyline(arrow.tip, arc_pts) > 0.45:
+            tip = arrow.tip
+            if not (ax0 <= tip.x <= ax1 and ay0 <= tip.y <= ay1):
+                continue
+            if _dist_point_to_polyline(tip, arc_pts) > 0.45:
                 continue
             radial = arrow.tip - center
             if radial.magnitude < 0.2 or abs(arrow.direction.dot(radial.normalize())) < 0.88:
@@ -214,7 +221,7 @@ def _stroked_radius_labels(page, arrows, thin_lines, contour_arcs, ink, reserved
                 glyphs = [e for e in ink_in_box(ink, box, .08) if e.dxf.handle not in reserved]
                 if not glyphs:
                     continue
-                for values, ents in stroke_numbers(glyphs, arrow.length, 0, allow_radius=True, allow_limit_words=True):
+                for values, ents in stroke_numbers(glyphs, arrow.length, 0, allow_radius=True, allow_limit_words=True, require_radius=True):
                     hkey = frozenset(e.dxf.handle for e in ents)
                     if hkey in seen_sets:
                         continue
@@ -590,7 +597,11 @@ def _live_tangent_expr(wdir, wh, w_idx, w_nbr, angle_models, builder, vertices):
         theta0 = math.degrees(math.atan2(v0.y, v0.x))
         # Find independent edit key (nom_var if tolerance, else ang_name)
         tol_rec = builder.tol_vars.get(ang_name)
-        edit_key = tol_rec['nom_var'] if tol_rec and tol_rec.get('nom_var') else ang_name
+        edit_key = (
+            tol_rec['nom_var'] if tol_rec and tol_rec.get('nom_var')
+            else tol_rec['max_var'] if tol_rec and tol_rec.get('max_var')
+            else ang_name
+        )
         env1 = {**builder.env, edit_key: builder.env[edit_key] + 1.0}
         for vrow in builder.vars_list:
             if vrow.get('expr'):

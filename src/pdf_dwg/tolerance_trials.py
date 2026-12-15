@@ -4,10 +4,11 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 
 import ezdxf
 
-from engine.param_builder import cold_reload_mutate, eval_expr
+from engine.param_builder import cold_reload_mutate, eval_expr, read_dxf_fast
 from geometry_roles import DESIGN_TARGETS, classify_entity
 from source_callouts import read_source_callouts
 
@@ -132,7 +133,10 @@ def fixed_coordinates(entity):
     raise ValueError(f'无法复测固定轮廓 {entity.dxf.handle} 的 {entity.dxftype()} 几何。')
 
 
-def verify_tolerance_edits(dwg, dxf, bindings, coverage, workdir):
+_DXF_READ_LOCK = threading.Lock()
+
+
+def verify_tolerance_edits(dwg, dxf, bindings, coverage, workdir, before_doc=None, executor=None, read_lock=None):
     metadata = bindings['metadata']
     by_name = defaultdict(list)
     for item in metadata.get('dim_tol_bindings', ()):
@@ -164,7 +168,6 @@ def verify_tolerance_edits(dwg, dxf, bindings, coverage, workdir):
         return report
     variables = [*bindings['vars'], *bindings.get('audit_vars',())]
     baseline = parameter_values(variables, {})
-    before = ezdxf.readfile(dxf)
     plans = []
     for mode,name in modes.items():
         item = by_name[name][0]
@@ -181,20 +184,41 @@ def verify_tolerance_edits(dwg, dxf, bindings, coverage, workdir):
     if 'Tol_State' in baseline:
         plans.extend((phase, {'Tol_State':value}, list(by_name)) for phase,value in [('minimum',0), ('maximum',1)])
 
+    dxf_lock = read_lock or _DXF_READ_LOCK
     with TemporaryDirectory(dir=workdir) as tmp:
-        path = Path(tmp)/'trial'
-        for phase,edits,names in plans:
+        tmp_dir = Path(tmp)
+        def _run_plan_cad(idx, edits):
+            out_base = tmp_dir / f'trial_{idx}'
+            cold_reload_mutate(dwg, edits, out_base.with_suffix('.dwg'), out_base.with_suffix('.dxf'),
+                               run_paramsync=False, load_live_sync=True)
+            return read_dxf_fast(out_base.with_suffix('.dxf'), lock=dxf_lock)
+
+        pool = executor
+        prepared = []
+        for idx, (phase, edits, names) in enumerate(plans):
+            trial = parameter_values(variables, edits)
+            reused = all(trial[k] == baseline[k] for k in edits)
+            fut = None
+            if not reused and pool is not None:
+                fut = pool.submit(_run_plan_cad, idx, edits)
+            prepared.append((idx, phase, edits, names, trial, reused, fut))
+
+        if before_doc is not None:
+            before = before_doc
+        else:
+            before = read_dxf_fast(dxf, lock=dxf_lock)
+
+        for idx, phase, edits, names, trial, reused, fut in prepared:
             case = dict(phase=phase, edits=edits, readouts=[], issues=[])
             report['trials'].append(case)
             try:
-                trial = parameter_values(variables, edits)
-                case['baselineReused'] = all(trial[k]==baseline[k] for k in edits)
-                if case['baselineReused']:
+                case['baselineReused'] = reused
+                if reused:
                     doc = before
+                elif fut is not None:
+                    doc = fut.result()
                 else:
-                    cold_reload_mutate(dwg, edits, path.with_suffix('.dwg'), path.with_suffix('.dxf'),
-                                       run_paramsync=False, load_live_sync=True)
-                    doc = ezdxf.readfile(path.with_suffix('.dxf'))
+                    doc = _run_plan_cad(idx, edits)
                 checked = set()
                 checked_source = set()
                 for name,items in by_name.items():

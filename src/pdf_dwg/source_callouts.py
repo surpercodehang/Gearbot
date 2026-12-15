@@ -421,6 +421,9 @@ def read_source_callouts(doc, callouts, values):
                     complete=(bool(arcs) and kinds.count('LINE')>=min_lines
                               and any(arc_within(arc,actual/2+2) for arc in arcs)
                               and all(arc_within(arc,actual/2+70) for arc in arcs))
+                elif row.get('outsideArrows'):
+                    complete=(bool(arcs) and kinds.count('LINE')>=min_lines
+                              and all(arc_within(arc,min(actual/2+45,170)) for arc in arcs))
                 else:
                     complete=bool(arcs) and kinds.count('LINE')>=min_lines and all(
                         arc_within(arc,actual/2+1) for arc in arcs)

@@ -463,9 +463,9 @@ def couple_projected_circles(builder, pages, callouts, coverage, mutations):
     return coupled
 
 
-def build_features(raw, pages, options, search_text=()):
-    builder=ParametricDrawingBuilder(raw)
-    if any(not page.get('scaleNotes') for page in pages):
+def build_features(raw, pages, options, search_text=(), raw_doc=None, stroked_scale_checked=False):
+    builder=ParametricDrawingBuilder(raw, doc=raw_doc)
+    if not stroked_scale_checked and any(not page.get('scaleNotes') for page in pages):
         from stroke_readouts import stroked_scale_notes
         for page in pages:
             if not page.get('scaleNotes'):
@@ -544,7 +544,7 @@ def build_features(raw, pages, options, search_text=()):
         linear_callouts=bind_automatic_dimensions(builder,pages,linear_marks,coverage,mutations,
                                                   dimension_stats,bores,reserved,witnessed_fills)
         section_angle_callouts,section_angle_models=bind_section_angles(
-            builder,pages,single_angles,coverage,mutations,witnessed_fills)
+            builder,pages,single_angles,coverage,mutations,witnessed_fills,existing_callouts=linear_callouts)
         angular_callouts.extend(section_angle_callouts)
         angle_models.extend(section_angle_models)
         from cross_view_graph import bind_polar_angles, build_linkage_graph, couple_cross_view_graph
@@ -617,10 +617,12 @@ def build_features(raw, pages, options, search_text=()):
             retired_names=set(retired)
             names=[name for name in names if name not in retired_names]
         coverage['dimensionRecognition'] = dict(dimension_stats)
-        from design_parameter_scope import restrict_to_design_controls
+        from design_parameter_scope import chunk_long_polylines, restrict_to_design_controls
         selection=restrict_to_design_controls(builder,coverage,mutations)
         if selection is not None:
             names,mutations=selection
+        else:
+            chunk_long_polylines(builder,coverage,max_verts=14)
     if review is not None:
         from dimension_review import FullSheetReviewRequired, source_labels
         if options.get('basicFallback'):
@@ -643,7 +645,7 @@ def build_features(raw, pages, options, search_text=()):
     return built,dxf,names,mutations,coverage
 
 
-def geometry_changes(original, changed, coverage, bindings, mutations):
+def geometry_changes(original, changed, coverage, bindings, mutations, nominal_cache=None):
     from source_callouts import read_source_callouts
     from source_readouts import verify_replaced_readouts
     from engine.geometry_audit import verify_hatch_associations
@@ -653,7 +655,7 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
     metadata=bindings.get('metadata',{})
     roles=bindings.get('target_roles',{})
     def measures(path, edits):
-        doc=ezdxf.readfile(path)
+        doc=path if hasattr(path, 'entitydb') else ezdxf.readfile(path)
         if isinstance(coverage,dict):
             verify_replaced_readouts(doc, coverage)
         if isinstance(coverage,dict) and any(
@@ -712,7 +714,12 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
         except ValueError as error:
             hatches={'error':str(error)}
         return data,diameters,residual,read_source_callouts(doc,callouts,values),values,by_role,hatches
-    old,nominal,err0,old_callouts,old_values,old_roles,old_hatches=measures(original,{})
+    if nominal_cache is not None and 'nominal' in nominal_cache:
+        old,nominal,err0,old_callouts,old_values,old_roles,old_hatches=nominal_cache['nominal']
+    else:
+        old,nominal,err0,old_callouts,old_values,old_roles,old_hatches=measures(original,{})
+        if nominal_cache is not None:
+            nominal_cache['nominal']=(old,nominal,err0,old_callouts,old_values,old_roles,old_hatches)
     new,mutated,err1,new_callouts,new_values,new_roles,new_hatches=measures(changed,mutations)
     for row in callouts:
         key=row['handle']
@@ -729,8 +736,9 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
                    for wall in model['walls'] for side in ('lower','upper')}
         design_controls={name for callout in callouts for name in callout.get('parameters', ())}
         for f in coverage["bound"]:
+            f_handles = f.get("handles") or [f["handle"]]
             for state,values in [(old,old_values),(new,new_values)]:
-                vals=state[f["handle"]]
+                vals=[v for h in f_handles for v in state[h]]
                 width=max(vals[::2])-min(vals[::2])
                 height=max(vals[1::2])-min(vals[1::2])
                 controls=list(f["parameters"])
@@ -740,7 +748,7 @@ def geometry_changes(original, changed, coverage, bindings, mutations):
                     # Each bore-driven vertex is already measured against its
                     # solved coordinate. An unmarked material band's thickness
                     # can change when its inner wall moves.
-                    if (f["handle"],axis) in bore_axes and name not in design_controls:
+                    if any((h,axis) in bore_axes for h in f_handles) and name not in design_controls:
                         continue
                     if abs(measured-values[name]*f.get("scale",1))>.005:
                         raise ValueError("轮廓的实测宽高与设定的参数值不一致。")

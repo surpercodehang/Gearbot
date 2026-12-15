@@ -29,7 +29,7 @@ public partial class ParametricEngine
     // polyline together, but solve independent entities in smaller groups.
     private void SelectGroup(string handle)
     {
-        if (grp == null || (groupEdges >= 36 && groupLastHandle != handle))
+        if (grp == null || (groupEdges >= 10 && groupLastHandle != handle))
         {
             FinishGroup();
             grp = new Assoc2dConstraintGroup(new Plane(Point3d.Origin, Vector3d.ZAxis));
@@ -76,15 +76,18 @@ public partial class ParametricEngine
         return db.GetObjectId(false, new Handle(Convert.ToInt64(hex, 16)), 0);
     }
 
-    private ObjectId CreateVar(string name, double value, string expr)
+    private ObjectId CreateVar(string name, double value, string expr, bool isConstant = false)
     {
         AssocVariable v = new AssocVariable();
         net.AddAction(Post(v), true);
-        if (!string.IsNullOrEmpty(name)) v.SetName(name, true);
+        bool named = !string.IsNullOrEmpty(name);
+        if (named) v.SetName(name, true);
         v.Value = new ResultBuffer(new TypedValue(40, value));
         string err = "";
         string ex = string.IsNullOrEmpty(expr) ? Fmt(value) : expr;
-        v.SetExpression(ex, "", true, true, ref err, false);
+        // Anonymous coordinate helpers are never referenced by other variables, so skipping
+        // cycle-graph traversal and symbol dependency lookup on pure constants is exact and fast.
+        v.SetExpression(ex, "", named, named || !isConstant, ref err, !named);
         if (!string.IsNullOrEmpty(err))
         {
             throw new System.Exception("AssocVariable error on " + name + " (" + ex + "): " + err);
@@ -92,14 +95,14 @@ public partial class ParametricEngine
         return v.ObjectId;
     }
 
-    private ObjectId GetOrCreateExprVar(string expr, double value)
+    private ObjectId GetOrCreateExprVar(string expr, double value, bool isConstant = false)
     {
         if (userVars.ContainsKey(expr)) return userVars[expr];
         if (exprVars.ContainsKey(expr)) return exprVars[expr];
         // Distance constraints reference this variable by ObjectId. A name
         // would publish the solver's coordinate expression in PARAMETERS.
         helperCount++;
-        ObjectId id = CreateVar(null, value, expr);
+        ObjectId id = CreateVar(null, value, expr, isConstant);
         exprVars[expr] = id;
         return id;
     }
@@ -198,16 +201,18 @@ public partial class ParametricEngine
         }
 
         ConstrainedGeometry anc = GetAnchor(ax, ay);
-        string exX = string.IsNullOrEmpty(fx) ? Fmt(vx) : fx;
-        string exY = string.IsNullOrEmpty(fy) ? Fmt(vy) : fy;
+        bool constX = string.IsNullOrEmpty(fx);
+        bool constY = string.IsNullOrEmpty(fy);
+        string exX = constX ? Fmt(vx) : fx;
+        string exY = constY ? Fmt(vy) : fy;
 
         if (vx <= 0.001 || vy <= 0.001)
         {
             throw new System.Exception("Anchor must be strictly left and below every bound vertex: handle=" + handleHex);
         }
 
-        ObjectId varX = GetOrCreateExprVar(exX, vx);
-        ObjectId varY = GetOrCreateExprVar(exY, vy);
+        ObjectId varX = GetOrCreateExprVar(exX, vx, constX);
+        ObjectId varY = GetOrCreateExprVar(exY, vy, constY);
 
         try
         {
@@ -248,16 +253,18 @@ public partial class ParametricEngine
         else
         {
             ConstrainedGeometry anc = GetAnchor(ax, ay);
-            string exX = string.IsNullOrEmpty(cxExpr) ? Fmt(cxVal) : cxExpr;
-            string exY = string.IsNullOrEmpty(cyExpr) ? Fmt(cyVal) : cyExpr;
+            bool constX = string.IsNullOrEmpty(cxExpr);
+            bool constY = string.IsNullOrEmpty(cyExpr);
+            string exX = constX ? Fmt(cxVal) : cxExpr;
+            string exY = constY ? Fmt(cyVal) : cyExpr;
             grp.AddDistanceConstraint(
                 anc, center,
                 DistanceConstraint.DistanceDirectionType.FixedDirection,
-                MakeValDep(GetOrCreateExprVar(exX, cxVal)), ObjectId.Null, Vector3d.XAxis, null);
+                MakeValDep(GetOrCreateExprVar(exX, cxVal, constX)), ObjectId.Null, Vector3d.XAxis, null);
             grp.AddDistanceConstraint(
                 anc, center,
                 DistanceConstraint.DistanceDirectionType.FixedDirection,
-                MakeValDep(GetOrCreateExprVar(exY, cyVal)), ObjectId.Null, Vector3d.YAxis, null);
+                MakeValDep(GetOrCreateExprVar(exY, cyVal, constY)), ObjectId.Null, Vector3d.YAxis, null);
         }
 
         ObjectId diaVar = GetOrCreateExprVar(diaExpr, diaVal);
@@ -989,7 +996,6 @@ public partial class ParametricEngine
                         dim.RecomputeDimensionBlock(true);
                     }
                 }
-                LayoutDimensionReadouts(db,tr2);
                 tr2.Commit();
             }
 

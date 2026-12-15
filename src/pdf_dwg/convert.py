@@ -1,5 +1,6 @@
 """Local GearBot PDF → editable and dimension-driven DWG worker."""
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 import zipfile
 
 # The launcher uses isolated Python. Only load the engine shipped with GearBot.
@@ -20,7 +22,7 @@ import yaml
 from engine.cad_tools import ensure_engine_dll, run_accore
 from engine.compiler import compile_spec
 from engine.geometry_audit import _geometry_residual_gate
-from engine.param_builder import cold_reload_mutate, eval_expr
+from engine.param_builder import cold_reload_mutate, eval_expr, read_dxf_fast
 from features import bind_features, build_features, feature_candidates, geometry_changes
 from binding_index import parameter_index, write_index, write_linkage_index
 from inferred_features import discover, scale_notes
@@ -43,7 +45,7 @@ def run_script(drawing, name, lines, extra_env=None):
     return run_accore(drawing, script, job / (name + ".log"), extra_env=extra_env)
 
 
-def import_pdf(source, target):
+def import_pdf(source, target, return_doc=False):
     job = Path.cwd()
     pages = []
     offset = 0
@@ -99,13 +101,15 @@ def import_pdf(source, target):
         if current <= previous and (p["paths"] or p["words"] or p["rasters"]):
             raise ValueError(f'第 {p["page"]} 页导入后未得到 CAD 实体。')
         previous = current
+    raw_doc = None
     if any(not p["scaleNotes"] for p in pages) and (job / "raw.dxf").is_file():
         from stroke_readouts import stroked_scale_notes
-        raw_space = ezdxf.readfile(job / "raw.dxf").modelspace()
+        raw_doc = ezdxf.readfile(job / "raw.dxf")
+        raw_space = raw_doc.modelspace()
         for p in pages:
             if not p["scaleNotes"]:
                 p["scaleNotes"] = stroked_scale_notes(raw_space, p)
-    return pages
+    return (pages, raw_doc) if return_doc else pages
 
 
 def parameter_panel(log):
@@ -128,8 +132,9 @@ def readout_layout(log,phase):
 
 def layout_check_commands():
     dll=ensure_engine_dll()
+    dll_dir=local_path(dll.parent)
     return ['(setq oldtrust (getvar "TRUSTEDPATHS"))',
-            f'(setvar "TRUSTEDPATHS" (strcat oldtrust ";{local_path(dll.parent)}"))',
+            f'(if (not (vl-string-search "{dll_dir}" oldtrust)) (setvar "TRUSTEDPATHS" (strcat oldtrust ";{dll_dir}")))',
             f'(command "_.NETLOAD" "{local_path(dll)}")',
             '(setvar "TRUSTEDPATHS" oldtrust)',
             '(command "_.DIMREGEN")','(command "_.REGENALL")','GBDIMCHECK']
@@ -140,19 +145,22 @@ def saved_readout_layout(drawing,name):
     return readout_layout(log,'CHECK')
 
 
-def check_dwg(path, name, minimum, expected_assets=None, parametric=None, search_text=()):
+def check_dwg(path, name, minimum, expected_assets=None, parametric=None, search_text=(), precomputed_log=None):
     with path.open("rb") as f:
         if f.read(6) != b"AC1032":
             raise ValueError("AutoCAD 未生成有效的 DWG 2018 文件。")
-    lines = ['(setq ss (ssget "_X" (list (cons 410 (getvar "CTAB")))))',
-             '(princ (strcat "\\nGBCOUNT " (itoa (sslength ss)) "\\n"))',
-             '(setq imgs (ssget "_X" (list (cons 0 "IMAGE"))))',
-             '(if imgs (progn (setq i (sslength imgs)) (repeat i (setq i (1- i) obj (entget (cdr (assoc 340 (entget (ssname imgs i)))))) (princ (strcat "\\nGBASSET " (cdr (assoc 1 obj)) "\\n")))))']
-    if parametric is not None:
-        lines.extend([*layout_check_commands(),"_.-PARAMETERS","_?"])
-    if search_text:
-        lines.extend(search_text_commands(search_text))
-    log = run_script(path, name, lines, extra_env={"GEARBOT_DISABLE_LIVE_READOUTS":"1"})
+    if precomputed_log is not None:
+        log = precomputed_log
+    else:
+        lines = ['(setq ss (ssget "_X" (list (cons 410 (getvar "CTAB")))))',
+                 '(princ (strcat "\\nGBCOUNT " (itoa (sslength ss)) "\\n"))',
+                 '(setq imgs (ssget "_X" (list (cons 0 "IMAGE"))))',
+                 '(if imgs (progn (setq i (sslength imgs)) (repeat i (setq i (1- i) obj (entget (cdr (assoc 340 (entget (ssname imgs i)))))) (princ (strcat "\\nGBASSET " (cdr (assoc 1 obj)) "\\n")))))']
+        if parametric is not None:
+            lines.extend([*layout_check_commands(),"_.-PARAMETERS","_?"])
+        if search_text:
+            lines.extend(search_text_commands(search_text))
+        log = run_script(path, name, lines, extra_env={"GEARBOT_DISABLE_LIVE_READOUTS":"1"})
     if search_text:
         verify_search_text_log(log, search_text)
     count = re.search(r"(?m)^GBCOUNT (\d+)", log)
@@ -267,8 +275,9 @@ def build_solid(source, target, setup_error):
     if setup_error:
         raise ValueError(setup_error)
     dll = ensure_engine_dll()
+    dll_dir = dll.parent.as_posix()
     load = ['(setq oldtrust (getvar "TRUSTEDPATHS"))',
-            f'(setvar "TRUSTEDPATHS" (strcat oldtrust ";{dll.parent.as_posix()}"))',
+            f'(if (not (vl-string-search "{dll_dir}" oldtrust)) (setvar "TRUSTEDPATHS" (strcat oldtrust ";{dll_dir}")))',
             f'(command "_.NETLOAD" "{dll.as_posix()}")','(setvar "TRUSTEDPATHS" oldtrust)']
     log = run_script(source,"build-solid",load+["BUILD3D"],{"BUILD3D_OUT_DWG":str(target)})
     built = re.search(r"(?m)^BUILD3D_OK [^\r\n]*?vol_final=([\d.eE+\-]+)",log)
@@ -342,7 +351,18 @@ def extend_recipe(profile,custom,options):
         profile["verify"]["geometry_audit"]=(old if isinstance(old,list) else [old])+(new if isinstance(new,list) else [new])
 
 
-def parameterize(raw, pages, target, digest, options, search_text=()):
+def _run_verify_dwg_script(path, name, search_text=()):
+    lines = ['(setq ss (ssget "_X" (list (cons 410 (getvar "CTAB")))))',
+             '(princ (strcat "\\nGBCOUNT " (itoa (sslength ss)) "\\n"))',
+             '(setq imgs (ssget "_X" (list (cons 0 "IMAGE"))))',
+             '(if imgs (progn (setq i (sslength imgs)) (repeat i (setq i (1- i) obj (entget (cdr (assoc 340 (entget (ssname imgs i)))))) (princ (strcat "\\nGBASSET " (cdr (assoc 1 obj)) "\\n")))))',
+             *layout_check_commands(), "_.-PARAMETERS", "_?"]
+    if search_text:
+        lines.extend(search_text_commands(search_text))
+    return run_script(path, name, lines, extra_env={"GEARBOT_DISABLE_LIVE_READOUTS":"1"})
+
+
+def parameterize(raw, pages, target, digest, options, search_text=(), verify_name=None, raw_doc=None, stroked_scale_checked=False):
     job = Path.cwd()
     generic_only=options.get("genericOnly",False)
     if generic_only and (options.get("recipe") or options["mode"]!="both"):
@@ -447,14 +467,55 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
         options["automatic"]=bool(options.get("extend_automatic")) or not (
             options.get("recipe") or options.get("profiles") or options.get("outline_regions")
             or options.get("basicFallback"))
-        dwg, dxf, parameters, mutations, coverage = build_features(raw, pages, options, search_text)
+        dwg, dxf, parameters, mutations, coverage = build_features(
+            raw, pages, options, search_text, raw_doc=raw_doc, stroked_scale_checked=stroked_scale_checked)
         audit = None
     moved = job / "changed.dxf"
-    log = cold_reload_mutate(dwg,mutations,job/"changed.dwg",moved)
-    if "PARAMSYNC_OK" not in log or not moved.is_file():
-        raise ValueError("独立重开 DWG 后的改参操作失败。")
     bindings = json.loads((dwg.parent / (dwg.stem+"_spec.json")).read_text("utf-8"))
-    checks = geometry_changes(dxf, moved, coverage, bindings, mutations)
+    callouts=coverage.get('sourceCallouts',[])
+    shutil.copyfile(dwg, target / "parametric.dwg")
+    ensure_engine_dll()
+
+    dxf_read_lock = threading.Lock()
+
+    def _run_trial_branch():
+        t_log = cold_reload_mutate(dwg, mutations, job/"changed.dwg", moved)
+        if "PARAMSYNC_OK" not in t_log or not moved.is_file():
+            return t_log, None, None
+        t_layout = saved_readout_layout(job/'changed.dwg', 'verify-trial-readouts')
+        t_doc = read_dxf_fast(moved, lock=dxf_read_lock)
+        return t_log, t_layout, t_doc
+
+    def _run_native_branch():
+        n_dxf = job/'native-edit.dxf'
+        cold_reload_mutate(dwg, mutations, job/'native-edit.dwg', n_dxf, run_paramsync=False, load_live_sync=True)
+        if not n_dxf.is_file():
+            return None, None
+        n_layout = saved_readout_layout(job/'native-edit.dwg', 'verify-direct-readouts')
+        n_doc = read_dxf_fast(n_dxf, lock=dxf_read_lock)
+        return n_layout, n_doc
+
+    verify_log = None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fut_trial = pool.submit(_run_trial_branch)
+        fut_native = pool.submit(_run_native_branch) if callouts else None
+        fut_verify = (
+            pool.submit(_run_verify_dwg_script, target/"parametric.dwg", verify_name,
+                        coverage.get('pdfSearchTextHandles', ()))
+            if verify_name else None
+        )
+        nominal_doc = read_dxf_fast(dxf, lock=dxf_read_lock)
+        tol_report = verify_tolerance_edits(dwg, dxf, bindings, coverage, job,
+                                            before_doc=nominal_doc, executor=pool, read_lock=dxf_read_lock)
+        log, trial_layout, moved_doc = fut_trial.result()
+        native_result = fut_native.result() if fut_native is not None else None
+        if fut_verify is not None:
+            verify_log = fut_verify.result()
+
+    if "PARAMSYNC_OK" not in log or moved_doc is None:
+        raise ValueError("独立重开 DWG 后的改参操作失败。")
+    nominal_cache = {}
+    checks = geometry_changes(nominal_doc, moved_doc, coverage, bindings, mutations, nominal_cache=nominal_cache)
     if not checks["changedGeometry"]:
         raise ValueError("改参后没有测到实际轮廓变化。")
     parameters,table,stats=parameter_index(bindings,coverage,parameters,mutations,pages)
@@ -466,7 +527,6 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
         hiddenPdfSearchText=len(coverage['pdfSearchTextHandles']),
         replacedRecipeText=len(recipe_readouts.get('replaced', ())),
         ambiguousRecipeReadouts=[row['handle'] for row in recipe_readouts.get('ambiguous', ())])
-    trial_layout=saved_readout_layout(job/'changed.dwg','verify-trial-readouts')
     trial_layout['moved']=readout_layout(log,'LAYOUT')['moved']
     stats['readoutLayout']=dict(
         nominal=readout_layout(dwg.with_name(dwg.stem+'_build.log').read_bytes().decode('utf-16le',errors='replace'),'LAYOUT'),
@@ -475,15 +535,13 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
                                 for h in row.get('retainedReadoutExtensions',())}),
         linkedExtensions=len({link['handle'] for row in coverage.get('sourceCallouts',())
                               for link in row.get('linkedReadoutExtensions',())}))
-    callouts=coverage.get('sourceCallouts',[])
     if callouts:
-        native=job/'native-edit.dxf'
-        cold_reload_mutate(dwg,mutations,job/'native-edit.dwg',native,run_paramsync=False,load_live_sync=True)
-        if not native.is_file():
+        native_layout, native_doc = native_result
+        if native_doc is None:
             raise ValueError('AutoCAD 直接改参未生成复核文件。')
-        direct=geometry_changes(dxf,native,coverage,bindings,mutations)
+        direct=geometry_changes(nominal_doc,native_doc,coverage,bindings,mutations,nominal_cache=nominal_cache)
         stats['hatchChecks']['nativeEdit']=direct['hatchChecks']['trial']
-        stats['readoutLayout']['nativeEdit']=saved_readout_layout(job/'native-edit.dwg','verify-direct-readouts')
+        stats['readoutLayout']['nativeEdit']=native_layout
         stats['nativeEditChecks']=dict(controls=len(mutations),combined=True,readouts=direct['verifiedSourceCallouts'],
                                        changedReadouts=direct['changedSourceCallouts'])
         if direct['verifiedAngles']:
@@ -496,7 +554,7 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
     stats['pendingGeometryControls']=sorted(set(stats['pendingGeometryControls']) | (callout_names-model_controls))
     stats['pendingCalloutViews']=[dict(parameter=row['parameter'],view=row['view'],handle=row['handle'])
                                   for row in callouts if row.get('viewGeometryTargets')==0]
-    stats['toleranceTrials']=verify_tolerance_edits(dwg,dxf,bindings,coverage,job)
+    stats['toleranceTrials']=tol_report
     if callout_names:
         measured=[row for row in callouts if row['parameter'] in model_controls and row.get('viewGeometryTargets',1)>0]
         stats['verifiedSourceCallouts']=len(measured)
@@ -526,15 +584,19 @@ def parameterize(raw, pages, target, digest, options, search_text=()):
     write_index(target/"参数索引.csv",table)
     if coverage.get("linkageGraph",{}).get("links"):
         write_linkage_index(target/"联动关系.csv",coverage["linkageGraph"])
-    shutil.copyfile(dwg, target / "parametric.dwg")
-    return dict(parameters=parameters,parameterTable=table,coverageStats=stats,coverage=coverage,mutations=mutations,geometryAudit=audit,**checks),solid_error
+    out = dict(parameters=parameters,parameterTable=table,coverageStats=stats,coverage=coverage,mutations=mutations,geometryAudit=audit,**checks)
+    if verify_log is not None:
+        out["_verifyLog"] = verify_log
+    return out,solid_error
 
 
-def verified_parameters(raw,pages,target,digest,options,assets,search_text=()):
+def verified_parameters(raw,pages,target,digest,options,assets,search_text=(),raw_doc=None,stroked_scale_checked=False):
     try:
-        result,solid=parameterize(raw,pages,target,digest,options,search_text)
+        result,solid=parameterize(raw,pages,target,digest,options,search_text,verify_name="verify-parametric",
+                                  raw_doc=raw_doc,stroked_scale_checked=stroked_scale_checked)
         check_dwg(target/"parametric.dwg","verify-parametric",1,assets,result,
-                  search_text=result['coverage']['pdfSearchTextHandles'])
+                  search_text=result['coverage']['pdfSearchTextHandles'],
+                  precomputed_log=result.pop("_verifyLog", None))
         return result,solid
     except FullSheetReviewRequired:
         raise
@@ -543,9 +605,11 @@ def verified_parameters(raw,pages,target,digest,options,assets,search_text=()):
         cause=str(error)
     # Retry on the original import, never on the partially constrained DWG.
     try:
-        result,solid=parameterize(raw,pages,target,digest,{**options,"basicFallback":True},search_text)
+        result,solid=parameterize(raw,pages,target,digest,{**options,"basicFallback":True},search_text,
+                                  verify_name="verify-basic-parametric",stroked_scale_checked=stroked_scale_checked)
         check_dwg(target/"parametric.dwg","verify-basic-parametric",1,assets,result,
-                  search_text=result['coverage']['pdfSearchTextHandles'])
+                  search_text=result['coverage']['pdfSearchTextHandles'],
+                  precomputed_log=result.pop("_verifyLog", None))
     except FullSheetReviewRequired as error:
         raise FullSheetReviewRequired(error.review,cause) from error
     except Exception as error:
@@ -562,7 +626,7 @@ def main():
     source = job/"input.pdf"
     with source.open("rb") as pdf:
         digest = hashlib.file_digest(pdf, "sha256").hexdigest()
-    pages = import_pdf(source, target)
+    pages, raw_doc = import_pdf(source, target, return_doc=True)
     if options["mode"] == "inspect":
         (job/"result.json").write_text(json.dumps(inspect_source(job/"raw.dxf",pages,digest,options),ensure_ascii=False),encoding="utf-8")
         return
@@ -585,7 +649,8 @@ def main():
     if options["mode"] != "editable":
         try:
             report["parametric"],solid_error = verified_parameters(
-                job/"raw.dxf",pages,target,digest,options,assets,search_text)
+                job/"raw.dxf",pages,target,digest,options,assets,search_text,
+                raw_doc=raw_doc,stroked_scale_checked=True)
         except FullSheetReviewRequired as error:
             for name in ("parametric.dwg","参数索引.csv","图面标注复核.csv"):
                 (target/name).unlink(missing_ok=True)

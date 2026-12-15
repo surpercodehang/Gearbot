@@ -11,7 +11,7 @@ import { runtimeDependencies } from '../src/engine-settings.mjs';
 import { engineeringCall } from '../src/engineering-tools.mjs';
 
 for(const scriptName of ['dwg-target-roles','dwg-reference-readouts','native-tolerance-trials','dwg-hatch-associations',
-  'dwg-recipe-sheet-review','dwg-callout-ledger','dwg-limit-witnesses','dwg-arrow-fills']){
+  'dwg-recipe-sheet-review','dwg-callout-ledger','dwg-limit-witnesses','dwg-arrow-fills','dwg-generalized-enhancements']){
   test(scriptName,{skip:process.env.GEARBOT_CAD_TEST!=='1',timeout:180000},async()=>{
     const {python}=await runtimeDependencies();
     const script=fileURLToPath(new URL('./'+scriptName+'.py',import.meta.url));

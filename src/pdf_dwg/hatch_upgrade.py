@@ -102,6 +102,8 @@ def _extract_parametric_faces(builder, handles, vert_exprs, probe_env, snap_tol=
 
     # Node storage: [Vec2_nom, expr_x, expr_y, Vec2_probe, Vec2_eval_nom]
     nodes = []
+    node_grid = defaultdict(list)
+    cell = max(snap_tol * 4.0, 0.25)
 
     def _is_live(ex, ey):
         try:
@@ -115,15 +117,21 @@ def _extract_parametric_faces(builder, handles, vert_exprs, probe_env, snap_tol=
 
     def get_node(pt, ex, ey):
         live_new, p_new, n_new = _is_live(ex, ey)
-        for idx, nd in enumerate(nodes):
-            if pt.distance(nd[0]) <= snap_tol:
-                # Prefer a live parametric expression over a static one if one branch wasn't bound
-                live_old = nd[3].distance(nd[4]) > 1e-5
-                if live_new and not live_old:
-                    nd[1], nd[2], nd[3], nd[4] = ex, ey, p_new, n_new
-                return idx
+        gx, gy = math.floor(pt.x / cell), math.floor(pt.y / cell)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for idx in node_grid.get((gx + dx, gy + dy), ()):
+                    nd = nodes[idx]
+                    if pt.distance(nd[0]) <= snap_tol:
+                        # Prefer a live parametric expression over a static one if one branch wasn't bound
+                        live_old = nd[3].distance(nd[4]) > 1e-5
+                        if live_new and not live_old:
+                            nd[1], nd[2], nd[3], nd[4] = ex, ey, p_new, n_new
+                        return idx
+        idx = len(nodes)
         nodes.append([pt, ex, ey, p_new, n_new])
-        return len(nodes) - 1
+        node_grid[(gx, gy)].append(idx)
+        return idx
 
     # Pass 1: register all segment endpoints
     seg_endpoints = []
@@ -131,6 +139,12 @@ def _extract_parametric_faces(builder, handles, vert_exprs, probe_env, snap_tol=
         ua = get_node(pa, ea[0], ea[1])
         ub = get_node(pb, eb[0], eb[1])
         seg_endpoints.append((ua, ub, pa, pb, ea, eb))
+
+    # Build a coarser grid for fast T-junction queries along long segments.
+    tj_cell = 2.0
+    tj_grid = defaultdict(list)
+    for ni, nd in enumerate(nodes):
+        tj_grid[(math.floor(nd[0].x / tj_cell), math.floor(nd[0].y / tj_cell))].append(ni)
 
     # Pass 2: split segments at interior T-junction nodes
     edges = []
@@ -140,23 +154,32 @@ def _extract_parametric_faces(builder, handles, vert_exprs, probe_env, snap_tol=
         l2 = ab.dot(ab)
         L = math.sqrt(l2)
         splits = [(0.0, ua), (1.0, ub)]
-        for ni, nd in enumerate(nodes):
-            if ni == ua or ni == ub:
-                continue
-            t = (nd[0] - pa).dot(ab) / l2
-            if 0.0 < t < 1.0 and t * L > snap_tol and (1.0 - t) * L > snap_tol:
-                proj = pa + ab * t
-                if nd[0].distance(proj) <= snap_tol:
-                    # If the T-junction node was stationary while the parent edge moves,
-                    # upgrade the node's expression by exact interpolation along (ea, eb).
-                    live_nd = nd[3].distance(nd[4]) > 1e-5
-                    if not live_nd and (is_parametric(ea[0]) or is_parametric(eb[0]) or is_parametric(ea[1]) or is_parametric(eb[1])):
-                        ix = _interpolate_expr(ea[0], eb[0], t)
-                        iy = _interpolate_expr(ea[1], eb[1], t)
-                        live_i, p_i, n_i = _is_live(ix, iy)
-                        if live_i:
-                            nd[1], nd[2], nd[3], nd[4] = ix, iy, p_i, n_i
-                    splits.append((t, ni))
+        x0, x1 = (pa.x, pb.x) if pa.x <= pb.x else (pb.x, pa.x)
+        y0, y1 = (pa.y, pb.y) if pa.y <= pb.y else (pb.y, pa.y)
+        gx0, gx1 = math.floor((x0 - snap_tol) / tj_cell), math.floor((x1 + snap_tol) / tj_cell)
+        gy0, gy1 = math.floor((y0 - snap_tol) / tj_cell), math.floor((y1 + snap_tol) / tj_cell)
+        seen_ni = set()
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for ni in tj_grid.get((gx, gy), ()):
+                    if ni == ua or ni == ub or ni in seen_ni:
+                        continue
+                    seen_ni.add(ni)
+                    nd = nodes[ni]
+                    t = (nd[0] - pa).dot(ab) / l2
+                    if 0.0 < t < 1.0 and t * L > snap_tol and (1.0 - t) * L > snap_tol:
+                        proj = pa + ab * t
+                        if nd[0].distance(proj) <= snap_tol:
+                            # If the T-junction node was stationary while the parent edge moves,
+                            # upgrade the node's expression by exact interpolation along (ea, eb).
+                            live_nd = nd[3].distance(nd[4]) > 1e-5
+                            if not live_nd and (is_parametric(ea[0]) or is_parametric(eb[0]) or is_parametric(ea[1]) or is_parametric(eb[1])):
+                                ix = _interpolate_expr(ea[0], eb[0], t)
+                                iy = _interpolate_expr(ea[1], eb[1], t)
+                                live_i, p_i, n_i = _is_live(ix, iy)
+                                if live_i:
+                                    nd[1], nd[2], nd[3], nd[4] = ix, iy, p_i, n_i
+                            splits.append((t, ni))
         splits.sort(key=lambda item: item[0])
         for (_, u), (_, v) in zip(splits, splits[1:]):
             if u != v:
@@ -224,9 +247,8 @@ def _extract_parametric_faces(builder, handles, vert_exprs, probe_env, snap_tol=
     return nodes, faces
 
 
-def _candidate_hatch_strokes(builder, box, annotation_handles, max_lw=20):
-    """Collect straight non-orthogonal PDF strokes inside `box` that could be static hatching."""
-    l, b, r, t = box
+def _collect_all_hatch_strokes(builder, annotation_handles, max_lw=35):
+    """Single-pass scan of straight diagonal PDF strokes across modelspace for fast per-view queries."""
     out = []
     for ent in builder.msp:
         h = ent.dxf.handle
@@ -261,9 +283,19 @@ def _candidate_hatch_strokes(builder, box, annotation_handles, max_lw=20):
         if ang < 5.0 or ang > 175.0 or abs(ang - 90.0) < 5.0:
             continue
         mp = (p0 + p1) * 0.5
-        if l - 0.1 <= mp.x <= r + 0.1 and b - 0.1 <= mp.y <= t + 0.1:
-            out.append((ent, p0, p1, mp, ang, L))
+        out.append((ent, p0, p1, mp, ang, L, lw))
     return out
+
+
+def _candidate_hatch_strokes(builder, box, annotation_handles, max_lw=20, precollected=None):
+    """Collect straight non-orthogonal PDF strokes inside `box` that could be static hatching."""
+    l, b, r, t = box
+    pool = precollected if precollected is not None else _collect_all_hatch_strokes(builder, annotation_handles, max_lw=max_lw)
+    return [
+        (ent, p0, p1, mp, ang, L)
+        for ent, p0, p1, mp, ang, L, lw in pool
+        if lw <= max_lw and l - 0.1 <= mp.x <= r + 0.1 and b - 0.1 <= mp.y <= t + 0.1
+    ]
 
 
 def _fit_parallel_hatch_family(strokes, poly):
@@ -380,8 +412,13 @@ def _simplify_face_nodes(face_node_ids, nodes):
     return ids
 
 
-def _emit_defpoints_loop(builder, node_ids, nodes):
-    """Emit an invisible closed Defpoints parametric LWPOLYLINE for associative hatch boundaries."""
+def _emit_defpoints_loop(builder, node_ids, nodes, chunk_size=None):
+    """Emit invisible Defpoints parametric LWPOLYLINE(s) for associative hatch boundaries.
+
+    When chunk_size is set and len(node_ids) > chunk_size, splits the closed loop into
+    connected open polylines sharing exact endpoint expressions so AutoCAD solves each
+    chunk in a small Assoc2dConstraintGroup instead of one huge O(V^3) group.
+    """
     pts_spec = []
     nom_pts = []
     for nid in node_ids:
@@ -393,21 +430,44 @@ def _emit_defpoints_loop(builder, node_ids, nodes):
         nom_pts.append((nx, ny))
     ax = min(p[0] for p in nom_pts) - 20.0
     ay = min(p[1] for p in nom_pts) - 20.0
-    start_idx = len(builder.bind_vertices)
-    h = builder.add_param_polyline(
-        pts_spec,
-        ox=0.0,
-        oy=0.0,
-        scale=1.0,
-        anchor=(ax, ay),
-        closed=True,
-        layer="Defpoints",
-        lineweight=-3,
-        invisible=True,
-    )
-    for vr in builder.bind_vertices[start_idx:]:
-        vr["auxiliaryGeometry"] = True
-    return h
+    if not chunk_size or len(pts_spec) <= chunk_size:
+        start_idx = len(builder.bind_vertices)
+        h = builder.add_param_polyline(
+            pts_spec,
+            ox=0.0,
+            oy=0.0,
+            scale=1.0,
+            anchor=(ax, ay),
+            closed=True,
+            layer="Defpoints",
+            lineweight=-3,
+            invisible=True,
+        )
+        for vr in builder.bind_vertices[start_idx:]:
+            vr["auxiliaryGeometry"] = True
+        return [h]
+    handles = []
+    n = len(pts_spec)
+    step = max(4, chunk_size)
+    for start in range(0, n, step):
+        end = min(start + step, n)
+        seg_pts = pts_spec[start:end] + ([pts_spec[0]] if end == n else [pts_spec[end]])
+        start_idx = len(builder.bind_vertices)
+        h = builder.add_param_polyline(
+            seg_pts,
+            ox=0.0,
+            oy=0.0,
+            scale=1.0,
+            anchor=(ax, ay),
+            closed=False,
+            layer="Defpoints",
+            lineweight=-3,
+            invisible=True,
+        )
+        for vr in builder.bind_vertices[start_idx:]:
+            vr["auxiliaryGeometry"] = True
+        handles.append(h)
+    return handles
 
 
 def upgrade_section_hatches(builder, coverage):
@@ -451,11 +511,19 @@ def upgrade_section_hatches(builder, coverage):
 
     upgraded = []
     consumed_strokes = set()
+    if not views:
+        return upgraded
+    max_view_lw = max((max(20, vw["lw"] - 1) if vw["lw"] >= 22 else 20) for vw in views)
+    all_hatch_strokes = _collect_all_hatch_strokes(builder, annotation_handles, max_lw=max_view_lw)
+    if len(all_hatch_strokes) < 3:
+        return upgraded
 
     for vw in views:
         max_lw = max(20, vw["lw"] - 1) if vw["lw"] >= 22 else 20
         strokes = [
-            s for s in _candidate_hatch_strokes(builder, vw["box"], annotation_handles, max_lw=max_lw)
+            s for s in _candidate_hatch_strokes(
+                builder, vw["box"], annotation_handles, max_lw=max_lw, precollected=all_hatch_strokes
+            )
             if s[0].dxf.handle not in consumed_strokes
         ]
         if len(strokes) < 3:
@@ -500,7 +568,7 @@ def upgrade_section_hatches(builder, coverage):
                 if all(is_point_in_polygon_2d(pt, poly) == 1 for pt in i_poly):
                     simp_i = _simplify_face_nodes(i_fids, nodes)
                     if len(simp_i) >= 3:
-                        island_handles.append(_emit_defpoints_loop(builder, simp_i, nodes))
+                        island_handles.extend(_emit_defpoints_loop(builder, simp_i, nodes))
 
             # Find any bound circle strictly inside this hatched face without hatch strokes inside it
             for ch in page_circles:
@@ -519,7 +587,7 @@ def upgrade_section_hatches(builder, coverage):
             simp_outer = _simplify_face_nodes(fids, nodes)
             if len(simp_outer) < 3:
                 continue
-            outer_h = _emit_defpoints_loop(builder, simp_outer, nodes)
+            outer_handles = _emit_defpoints_loop(builder, simp_outer, nodes, chunk_size=20)
 
             # ANSI31 native pattern angle is 45 deg, native spacing at scale=1 is 3.175 mm
             angle_deg = round((dom_ang - 45.0) % 180.0, 2)
@@ -532,7 +600,7 @@ def upgrade_section_hatches(builder, coverage):
             aci = orig_colors[0] if orig_colors and 1 <= orig_colors[0] <= 255 else 7
 
             builder.add_assoc_hatch(
-                [outer_h],
+                outer_handles,
                 pattern="ANSI31",
                 scale=scale,
                 angle_deg=angle_deg,
@@ -545,7 +613,8 @@ def upgrade_section_hatches(builder, coverage):
             upgraded.append(dict(
                 view=vw["view"],
                 page=vw["page"],
-                outerHandle=outer_h,
+                outerHandle=outer_handles[0],
+                outerHandles=outer_handles,
                 islandHandles=island_handles,
                 pattern="ANSI31",
                 angleDeg=angle_deg,

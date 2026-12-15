@@ -282,9 +282,48 @@ public partial class ParametricEngine
 
     private sealed class ReadoutScene
     {
+        private const double CellSize = 8.0;
         public readonly List<DrawingInk> Drawing = new List<DrawingInk>();
         public readonly List<Dimension> Dimensions = new List<Dimension>();
         public readonly Dictionary<ObjectId,List<DrawingInk>> DimensionsInk = new Dictionary<ObjectId,List<DrawingInk>>();
+        private readonly Dictionary<long,List<int>> grid = new Dictionary<long,List<int>>();
+
+        private static long CellKey(int gx, int gy)
+        {
+            return ((long)gx << 32) ^ (uint)gy;
+        }
+
+        private void IndexDrawingItem(int idx, PaperBox b)
+        {
+            int x0 = (int)Math.Floor(b.Left / CellSize);
+            int x1 = (int)Math.Floor(b.Right / CellSize);
+            int y0 = (int)Math.Floor(b.Bottom / CellSize);
+            int y1 = (int)Math.Floor(b.Top / CellSize);
+            // Guard against huge sheet-border entities flooding thousands of cells.
+            if ((long)(x1 - x0 + 1) * (y1 - y0 + 1) > 256)
+            {
+                List<int> huge;
+                if (!grid.TryGetValue(long.MinValue, out huge))
+                {
+                    huge = new List<int>();
+                    grid[long.MinValue] = huge;
+                }
+                huge.Add(idx);
+                return;
+            }
+            for (int gx = x0; gx <= x1; gx++)
+                for (int gy = y0; gy <= y1; gy++)
+                {
+                    long k = CellKey(gx, gy);
+                    List<int> bucket;
+                    if (!grid.TryGetValue(k, out bucket))
+                    {
+                        bucket = new List<int>();
+                        grid[k] = bucket;
+                    }
+                    bucket.Add(idx);
+                }
+        }
 
         public ReadoutScene(Database db, Transaction t)
         {
@@ -302,9 +341,16 @@ public partial class ParametricEngine
                 }
                 else if (entity is Hatch)
                 {
+                    int before = Drawing.Count;
                     RecordHatch((Hatch)entity,Drawing);
+                    for (int i = before; i < Drawing.Count; i++) IndexDrawingItem(i, Drawing[i].Bounds);
                 }
-                else RecordInk(entity,Drawing);
+                else
+                {
+                    int before = Drawing.Count;
+                    RecordInk(entity,Drawing);
+                    for (int i = before; i < Drawing.Count; i++) IndexDrawingItem(i, Drawing[i].Bounds);
+                }
             }
         }
 
@@ -328,10 +374,36 @@ public partial class ParametricEngine
                     reach = Math.Max(reach,spread+travel+dim.Dimtxt);
                 }
             var area = new PaperBox(center.X-reach,center.Y-reach,center.X+reach,center.Y+reach);
-            var local = Drawing.FindAll(item => item.Bounds.Touches(area));
+            var local = new List<DrawingInk>();
+            var seen = new HashSet<int>();
+            List<int> huge;
+            if (grid.TryGetValue(long.MinValue, out huge))
+            {
+                foreach (int idx in huge)
+                {
+                    if (seen.Add(idx) && Drawing[idx].Bounds.Touches(area))
+                        local.Add(Drawing[idx]);
+                }
+            }
+            int x0 = (int)Math.Floor(area.Left / CellSize);
+            int x1 = (int)Math.Floor(area.Right / CellSize);
+            int y0 = (int)Math.Floor(area.Bottom / CellSize);
+            int y1 = (int)Math.Floor(area.Top / CellSize);
+            for (int gx = x0; gx <= x1; gx++)
+                for (int gy = y0; gy <= y1; gy++)
+                {
+                    List<int> bucket;
+                    if (!grid.TryGetValue(CellKey(gx, gy), out bucket)) continue;
+                    foreach (int idx in bucket)
+                    {
+                        if (seen.Add(idx) && Drawing[idx].Bounds.Touches(area))
+                            local.Add(Drawing[idx]);
+                    }
+                }
             foreach (var item in DimensionsInk)
                 if (item.Key != dim.ObjectId)
-                    local.AddRange(item.Value.FindAll(ink => ink.Bounds.Touches(area)));
+                    foreach (DrawingInk ink in item.Value)
+                        if (ink.Bounds.Touches(area)) local.Add(ink);
             return local;
         }
     }
@@ -416,13 +488,11 @@ public partial class ParametricEngine
         }
         var scene = new ReadoutScene(db,t);
         var moved = new HashSet<ObjectId>();
-        int pending = 0;
+        var pendingIds = new HashSet<ObjectId>();
         if (skipPendingGuides)
         {
             foreach (Dimension dim in scene.Dimensions)
-                if (IsGuidePending(db, t, dim, dimGuides)) pending++;
-            if (pending > 0)
-                return new[] {scene.Dimensions.Count,0,0,pending};
+                if (IsGuidePending(db, t, dim, dimGuides)) pendingIds.Add(dim.ObjectId);
         }
         if (adjust)
             for (int pass=0; pass<2; pass++)
@@ -430,16 +500,18 @@ public partial class ParametricEngine
                 bool any=false;
                 foreach (Dimension dim in scene.Dimensions)
                 {
+                    if (pendingIds.Contains(dim.ObjectId)) continue;
                     if (ArrangeReadout(dim,t,scene)) { any=true; moved.Add(dim.ObjectId); }
                 }
                 if (!any) break;
             }
         var remaining = new List<string>();
         foreach (Dimension dim in scene.Dimensions)
-            if (AnnotationCollisions(dim,t,scene.Nearby(dim,0))>0) remaining.Add(dim.Handle.ToString());
+            if (!pendingIds.Contains(dim.ObjectId) && AnnotationCollisions(dim,t,scene.Nearby(dim,0))>0)
+                remaining.Add(dim.Handle.ToString());
         if (remaining.Count>0 && !adjust)
             Application.DocumentManager.MdiActiveDocument.Editor.WriteMessage("\nGBDIM_OVERLAPS {0}\n",String.Join(",",remaining));
-        return new[] {scene.Dimensions.Count,moved.Count,remaining.Count,pending};
+        return new[] {scene.Dimensions.Count,moved.Count,remaining.Count,pendingIds.Count};
     }
 
     [CommandMethod("GBDIMLAYOUT")]
